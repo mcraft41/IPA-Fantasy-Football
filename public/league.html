@@ -176,55 +176,106 @@
       <button data-tab="lineup" class="active">My Lineup</button>
       <button data-tab="leaderboard">Leaderboard</button>
       <button data-tab="players">Players</button>
+      <button data-tab="rules">Rules</button>
       <button data-tab="commish">Commissioner</button>
     </nav>
   </header>
   <main id="content"><div class="empty-state">Loading league…</div></main>
 </div>
 <div class="toast" id="toast"></div>
+<div id="save-status" style="display:none; position:fixed; top:12px; right:12px; z-index:60; background:rgba(0,0,0,0.7); color:#FFB703; padding:6px 14px; border-radius:100px; font-family:'Space Mono', monospace; font-size:12px;"></div>
 
 <script>
 /* ---------- storage helpers ----------
    Standalone build: data is stored on THIS server (same origin), not in a Claude
    artifact's window.storage. Anyone who can load this page over the network can
-   read and write league data — that's what lets people without Claude access use it. */
+   read and write league data — that's what lets people without Claude access use it.
+
+   Retries here are more patient than the Claude-artifact version's on purpose: free
+   hosts (Render's free tier, etc.) put the server to sleep after ~15 min idle and can
+   take 10-40 seconds to wake up on the next request. A quick 1-2 retry gives up long
+   before that wake-up finishes, which looks exactly like a permanent failure even
+   though the very next request would have worked. MAX_ATTEMPTS/backoff below are
+   sized to comfortably outlast a cold start. */
+const MAX_ATTEMPTS = 6;
+function backoffMs(attempt){ return Math.min(attempt * 2000, 8000); } // 2s,4s,6s,8s,8s,8s ≈ 36s total
+let serverKnownUnreachable = false; // once true, stop being patient for the rest of this page load
+
 async function sget(key, attempt){
   attempt = attempt || 1;
+  if(serverKnownUnreachable && attempt === 1){
+    console.error('Skipping retries for', key, '— server was already confirmed unreachable this session.');
+    return null;
+  }
+  if(attempt === 3){ setSaveStatus('Still connecting… if this keeps going, make sure the server is actually deployed and running.'); }
+  else if(attempt > 1){ setSaveStatus(`Connecting to server (attempt ${attempt} of ${MAX_ATTEMPTS})…`); }
   try{
     const res = await fetch('/api/kv/' + encodeURIComponent(key));
-    if(!res.ok) throw new Error('HTTP ' + res.status);
+    if(!res.ok) throw new Error('HTTP ' + res.status + ' from server');
     const body = await res.json();
+    setSaveStatus('');
+    serverKnownUnreachable = false;
     return body.found ? body.value : null;
   }catch(e){
-    if(attempt < 3){
-      await new Promise(r=>setTimeout(r, attempt * 400));
+    if(attempt < MAX_ATTEMPTS){
+      await new Promise(r=>setTimeout(r, backoffMs(attempt)));
       return sget(key, attempt + 1);
     }
     console.error('storage get failed after retries', key, e);
+    setSaveStatus('');
+    serverKnownUnreachable = true;
     return null;
   }
 }
 async function sset(key, value, attempt){
   attempt = attempt || 1;
+  if(serverKnownUnreachable && attempt === 1){
+    console.error('Skipping retries for', key, '— server was already confirmed unreachable this session.');
+    toast('Can\u2019t reach the server. Is it actually deployed and running?', true);
+    return false;
+  }
+  if(attempt === 1){ setSaveStatus('Saving…'); }
+  else if(attempt === 3){ setSaveStatus('Still trying to save… if this keeps going, make sure the server is actually deployed and running.'); }
+  else { setSaveStatus(`Still trying to reach the server (attempt ${attempt} of ${MAX_ATTEMPTS})…`); }
+  let networkFailure = false;
   try{
     const res = await fetch('/api/kv/' + encodeURIComponent(key), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ value }),
     });
-    if(!res.ok) throw new Error('HTTP ' + res.status);
+    if(!res.ok) throw new Error('HTTP ' + res.status + ' from server');
     const body = await res.json();
-    if(!body.ok) throw new Error('server did not confirm save');
+    if(!body.ok) throw new Error('server responded but did not confirm the save');
+    setSaveStatus('');
+    serverKnownUnreachable = false;
     return true;
   }catch(e){
-    if(attempt < 3){
-      await new Promise(r=>setTimeout(r, attempt * 400));
+    // A TypeError from fetch() itself (as opposed to an HTTP error status) means the
+    // request never reached a server at all — DNS failure, server not running, wrong
+    // URL, etc. Worth telling apart from "server responded but something went wrong."
+    if(e instanceof TypeError) networkFailure = true;
+    if(attempt < MAX_ATTEMPTS){
+      await new Promise(r=>setTimeout(r, backoffMs(attempt)));
       return sset(key, value, attempt + 1);
     }
     console.error('storage set failed after retries', key, e);
-    toast('Save failed after a few tries — check your connection and click Submit again.', true);
+    setSaveStatus('');
+    serverKnownUnreachable = true;
+    if(networkFailure){
+      toast('Can\u2019t reach the server at all. Is it actually deployed and running? If you opened this HTML file directly instead of visiting a live deployed URL, that\u2019s why \u2014 this page needs a running server behind it.', true);
+    } else {
+      toast('Save failed after several tries (' + MAX_ATTEMPTS + ') over about 30 seconds \u2014 the server responded but something\u2019s wrong server-side. Check the server\u2019s logs, or try again in a moment.', true);
+    }
     return false;
   }
+}
+
+function setSaveStatus(msg){
+  const el = document.getElementById('save-status');
+  if(!el) return;
+  el.textContent = msg;
+  el.style.display = msg ? 'block' : 'none';
 }
 
 function toast(msg, isError){
@@ -472,6 +523,7 @@ function render(){
   if(state.tab==='lineup') el.innerHTML = renderLineupTab();
   if(state.tab==='leaderboard') el.innerHTML = renderLeaderboardTab();
   if(state.tab==='players') el.innerHTML = renderPlayersTab();
+  if(state.tab==='rules') el.innerHTML = renderRulesTab();
   if(state.tab==='commish') el.innerHTML = renderCommishTab();
   attachHandlers();
 }
@@ -677,6 +729,108 @@ function renderPlayersTab(){
             </tr>`).join('')}
         </tbody>
       </table>
+    </div>
+  `;
+}
+
+/* ---------- RULES TAB ---------- */
+function renderRulesTab(){
+  const cap = state.settings.salaryCap;
+  return `
+    <div class="card">
+      <h2>How this league works</h2>
+      <p>This isn't a normal fantasy league. There's no draft, nobody "owns" a player,
+      and everyone picks from the exact same pool every single week. Here's the whole
+      format, start to finish.</p>
+    </div>
+
+    <div class="card">
+      <h3>The big twist: nobody owns anyone</h3>
+      <p>In a normal league, once you draft Josh Allen, nobody else in your league can
+      have him — he's yours all season. Not here. <b>Every player is available to
+      every manager, every week.</b> You and three other people in this league can all
+      start Josh Allen in the same week if you want to. There's no draft to sit
+      through, no waiver wire, no "someone already took my sleeper."</p>
+      <p class="field-note">The only thing stopping everyone from just picking the same
+      12 superstars is the salary cap below — that's what forces real decisions.</p>
+    </div>
+
+    <div class="card">
+      <h3>The salary cap: ${money(cap)} a week</h3>
+      <p>Every player has a price tag based on how good they are — stars cost more,
+      role players cost less. Your entire 9-player lineup has to fit under
+      <b>${money(cap)}</b> total. Spend it however you want: go heavy at one position
+      and scrape by elsewhere, or spread it evenly. The cap resets fresh every week, so
+      a bad build this week doesn't haunt you next week.</p>
+    </div>
+
+    <div class="card">
+      <h3>Your roster: 9 spots</h3>
+      <table>
+        <thead><tr><th>Slot</th><th>Who's eligible</th></tr></thead>
+        <tbody>
+          <tr><td>QB</td><td>Any quarterback</td></tr>
+          <tr><td>RB (x2)</td><td>Any running back</td></tr>
+          <tr><td>WR (x3)</td><td>Any wide receiver</td></tr>
+          <tr><td>TE</td><td>Any tight end</td></tr>
+          <tr><td>FLEX</td><td>Any RB, WR, or TE</td></tr>
+          <tr><td>D/ST</td><td>Any team's defense</td></tr>
+        </tbody>
+      </table>
+      <p class="field-note">The one rule: you can't put the same individual player in
+      two of your own slots. Otherwise, fill every spot however you like.</p>
+    </div>
+
+    <div class="card">
+      <h3>The weekly cycle</h3>
+      <p>Each week follows the same simple loop:</p>
+      <p>
+      1. <b>Build your lineup</b> — go to the My Lineup tab, enter your name (use the
+      exact same name every week so your season total tracks correctly), fill all 9
+      slots, stay under the cap, and click Submit.<br>
+      2. <b>The commissioner locks the week</b> — usually right before games kick off,
+      so nobody can peek at scores and sneak in a last-second swap.<br>
+      3. <b>Games happen.</b><br>
+      4. <b>Scores get entered</b> — the commissioner enters or imports each player's
+      real fantasy points for the week.<br>
+      5. <b>The leaderboard updates</b> — your score is the total of your 9 players'
+      real points that week.<br>
+      6. <b>A new week opens</b> — pick all over again, same full player pool, cap
+      reset to ${money(cap)}.
+      </p>
+    </div>
+
+    <div class="card">
+      <h3>Scoring</h3>
+      <p>Standard PPR (points-per-reception) scoring — the same system most fantasy
+      sites use: roughly 1 point per reception, 1 point per 10 rushing/receiving yards,
+      1 point per 25 passing yards, 6 points for a rushing/receiving touchdown, 4 for a
+      passing touchdown, and points off for interceptions and lost fumbles.
+      Defenses score on sacks, turnovers, touchdowns, safeties, and how many points
+      they allowed.</p>
+    </div>
+
+    <div class="card">
+      <h3>The leaderboard</h3>
+      <p>Check the Leaderboard tab for two views: a single week's standings, or the
+      season-long total across every week played so far. Your season score is just
+      the sum of your weekly scores — there's no separate playoff bracket, the whole
+      season is one running tally.</p>
+    </div>
+
+    <div class="card">
+      <h3>A few practical notes</h3>
+      <p>
+      • There's no login — anyone with the link can play. Just be consistent with your
+      name.<br>
+      • You can update your lineup as many times as you want until the commissioner
+      locks the week.<br>
+      • The Players tab shows every player's price and how many teams have rostered
+      them that week — handy for spotting an under-the-radar cheap option everyone else
+      is ignoring.<br>
+      • Because nobody "owns" a player permanently, there's no keeper element and
+      nothing carries over between weeks except your season point total.
+      </p>
     </div>
   `;
 }

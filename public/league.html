@@ -50,7 +50,7 @@
   .week-chip{
     font-family:'Space Mono', monospace; font-size:13px; color:var(--ink);
     background:var(--amber); padding:5px 12px; border-radius:100px; font-weight:700;
-    letter-spacing:0.5px; white-space:nowrap;
+    letter-spacing:0.5px; white-space:nowrap; text-transform:uppercase;
   }
   .subtag{ color:var(--chalk-dim); font-size:13px; margin-top:4px; }
   .shared-note{
@@ -172,6 +172,7 @@
     </div>
     <div class="subtag">Weekly salary-cap fantasy football — same players, different budgets, every week resets.</div>
     <div class="shared-note">🏟️ <span><b>This league is shared.</b> Everyone with this link sees the same players, lineups, and scores — there's no login. Enter your name to build a lineup.</span></div>
+    <div class="shared-note">🏈 <span><b>Preseason is a warmup.</b> The season opens with three preseason weeks, then the regular season begins with Week 1 on September 9, 2026. Preseason scores are visible under the Leaderboard's "Single week" view, but reset when the regular season starts — only Week 1 onward builds the season-long total.</span></div>
     <nav id="tabs">
       <button data-tab="lineup" class="active">My Lineup</button>
       <button data-tab="leaderboard">Leaderboard</button>
@@ -439,16 +440,30 @@ let state = {
 function money(n){ return '$' + Math.round(n).toLocaleString('en-US'); }
 
 /* ---------- bootstrap ---------- */
+// Week numbering: preseason weeks are -2, -1, 0 (Preseason Week 1/2/3), then the
+// regular season begins at week 1. This keeps "Week N" meaning exactly what it always
+// has for the regular season, while preseason weeks sort naturally before it. Scores
+// from preseason weeks count toward the season-long leaderboard total exactly the same
+// as any regular-season week — there's no separate "test" bucket, this is the real season.
+const PRESEASON_WEEK_LABELS = { '-2': 'Preseason Week 1', '-1': 'Preseason Week 2', '0': 'Preseason Week 3' };
+const REGULAR_SEASON_WEEK_1_LABEL = 'Week 1 \u2014 Sep 9, 2026';
+
 async function boot(){
   let settings = await sget('settings');
   if(!settings){
-    settings = { leagueName:'NFL Cap Fantasy League', salaryCap:60000, currentWeek:1, weekLocked:false, season:new Date().getFullYear(), backendUrl:'' };
+    settings = {
+      leagueName:'NFL Cap Fantasy League', salaryCap:60000, currentWeek:-2, weekLocked:false,
+      season:new Date().getFullYear(), backendUrl:'',
+      weekLabels: { ...PRESEASON_WEEK_LABELS, '1': REGULAR_SEASON_WEEK_1_LABEL },
+    };
     await sset('settings', settings);
+    await sset('weeks', [-2]);
   } else {
     // Backfill fields added in later versions, for leagues created before this update.
     let changed = false;
     if(settings.season == null){ settings.season = new Date().getFullYear(); changed = true; }
     if(settings.backendUrl == null){ settings.backendUrl = ''; changed = true; }
+    if(settings.weekLabels == null){ settings.weekLabels = {}; changed = true; }
     if(changed) await sset('settings', settings);
   }
   let players = await sget('players');
@@ -457,7 +472,7 @@ async function boot(){
     await sset('players', players);
   }
   let weeks = await sget('weeks');
-  if(!weeks){ weeks = [1]; await sset('weeks', weeks); }
+  if(!weeks){ weeks = [-2]; await sset('weeks', weeks); }
 
   state.settings = settings;
   state.players = players;
@@ -505,9 +520,13 @@ function computeManagerWeekScore(draftSlots, scoresMap){
 }
 
 /* ---------- render dispatch ---------- */
+function weekDisplayLabel(week){
+  const custom = state.settings.weekLabels && state.settings.weekLabels[String(week)];
+  return custom || ('Week ' + week);
+}
 function render(){
   document.getElementById('league-name-display').textContent = state.settings.leagueName;
-  document.getElementById('week-chip').textContent = 'WEEK ' + state.settings.currentWeek + (state.settings.weekLocked ? ' · LOCKED' : '');
+  document.getElementById('week-chip').textContent = weekDisplayLabel(state.settings.currentWeek) + (state.settings.weekLocked ? ' · LOCKED' : '');
   document.querySelectorAll('#tabs button').forEach(b=>{
     b.classList.toggle('active', b.dataset.tab === state.tab);
   });
@@ -546,7 +565,7 @@ function renderLineupTab(){
   }).join('');
 
   const lockedBanner = state.settings.weekLocked
-    ? `<div class="lock-banner">🔒 The commissioner has locked Week ${state.settings.currentWeek}. Lineups are final until next week opens.</div>` : '';
+    ? `<div class="lock-banner">🔒 The commissioner has locked ${weekDisplayLabel(state.settings.currentWeek)}. Lineups are final until next week opens.</div>` : '';
 
   const existing = state.managerName && state.lineups[state.managerName];
 
@@ -607,14 +626,14 @@ async function submitLineup(){
   if(ok){
     state.lineups = lineups;
     state.weekCache[week] = { ...(state.weekCache[week]||{}), lineups };
-    toast('Lineup saved for Week ' + week + '.');
+    toast('Lineup saved for ' + weekDisplayLabel(week) + '.');
     render();
   }
 }
 
 /* ---------- LEADERBOARD TAB ---------- */
 function renderLeaderboardTab(){
-  const weekOptions = state.weeks.map(w=>`<option value="${w}" ${String(w)===String(state.settings.currentWeek) && state.lbScope==='week' ? '' : ''}>Week ${w}</option>`).join('');
+  const weekOptions = state.weeks.map(w=>`<option value="${w}" ${String(w)===String(state.settings.currentWeek) && state.lbScope==='week' ? '' : ''}>${weekDisplayLabel(w)}</option>`).join('');
   return `
     <div class="card">
       <div class="flex-between">
@@ -631,7 +650,7 @@ function renderLeaderboardTab(){
       </div>
       ${state.lbScope==='week' ? `
         <label>Week</label>
-        <select id="lb-week">${state.weeks.map(w=>`<option value="${w}" ${w===state.lbWeek?'selected':''}>Week ${w}</option>`).join('')}</select>
+        <select id="lb-week">${state.weeks.map(w=>`<option value="${w}" ${w===state.lbWeek?'selected':''}>${weekDisplayLabel(w)}</option>`).join('')}</select>
       ` : ''}
       <div id="lb-table" style="margin-top:16px;">Loading…</div>
     </div>
@@ -654,7 +673,11 @@ async function renderLeaderboardTable(){
       return { name, pts };
     });
   } else {
-    const all = await Promise.all(state.weeks.map(w=>getWeekData(w)));
+    // Season total only counts regular-season weeks (week 1 onward). Preseason weeks
+    // still show up fine individually under "Single week" — they just don't carry
+    // forward into the season-long tally, since preseason is a fresh-slate warmup.
+    const regularSeasonWeeks = state.weeks.filter(w => w >= 1);
+    const all = await Promise.all(regularSeasonWeeks.map(w=>getWeekData(w)));
     const totals = {};
     all.forEach(data=>{
       Object.keys(data.lineups).forEach(name=>{
@@ -703,12 +726,12 @@ function renderPlayersTab(){
 
   return `
     <div class="card">
-      <h2>Player pool — Week ${week}</h2>
+      <h2>Player pool — ${weekDisplayLabel(week)}</h2>
       <div class="pill-toggle" id="pos-filter">
         ${filters.map(f=>`<button data-pos="${f}" class="${state.playerPosFilter===f?'active':''}">${f}</button>`).join('')}
       </div>
       <table>
-        <thead><tr><th>Player</th><th>Team</th><th>Pos</th><th style="text-align:right;">Salary</th><th style="text-align:right;">Week ${week} pts</th><th style="text-align:right;">Rostered by</th></tr></thead>
+        <thead><tr><th>Player</th><th>Team</th><th>Pos</th><th style="text-align:right;">Salary</th><th style="text-align:right;">${weekDisplayLabel(week)} pts</th><th style="text-align:right;">Rostered by</th></tr></thead>
         <tbody>
           ${list.map(p=>`
             <tr>
@@ -774,6 +797,16 @@ function renderRulesTab(){
     </div>
 
     <div class="card">
+      <h3>The schedule</h3>
+      <p>The season opens with three preseason weeks, then the regular season begins
+      with <b>Week 1 on September 9, 2026</b>. Think of the preseason weeks as a
+      warmup: you can build lineups and see scores for them just like any other week,
+      but those points <b>reset</b> once the regular season starts — they don't carry
+      into your season-long total. The season-long tally only starts adding up from
+      Week 1 onward.</p>
+    </div>
+
+    <div class="card">
       <h3>The weekly cycle</h3>
       <p>Each week follows the same simple loop:</p>
       <p>
@@ -805,8 +838,9 @@ function renderRulesTab(){
     <div class="card">
       <h3>The leaderboard</h3>
       <p>Check the Leaderboard tab for two views: a single week's standings, or the
-      season-long total across every week played so far. Your season score is just
-      the sum of your weekly scores — there's no separate playoff bracket, the whole
+      season-long total. The season-long total only includes Week 1 (regular season)
+      onward — preseason weeks are visible under "Single week" but reset rather than
+      feeding into it. There's no separate playoff bracket; from Week 1 on, the whole
       season is one running tally.</p>
     </div>
 
@@ -886,12 +920,20 @@ function renderCommishTab(){
 
     <div class="card">
       <h2>Week control</h2>
-      <p class="muted">Currently on <b style="color:var(--chalk);">Week ${week}</b> — ${state.settings.weekLocked ? 'locked' : 'open for lineup changes'}. ${managers.length} manager${managers.length===1?'':'s'} submitted so far.</p>
-      <div class="btn-row">
-        <button class="btn btn-ghost" id="toggle-lock">${state.settings.weekLocked ? 'Unlock this week' : 'Lock this week'}</button>
-        <button class="btn btn-primary" id="advance-week">Start Week ${week+1}</button>
+      <p class="muted">Currently on <b style="color:var(--chalk);">${weekDisplayLabel(week)}</b> — ${state.settings.weekLocked ? 'locked' : 'open for lineup changes'}. ${managers.length} manager${managers.length===1?'':'s'} submitted so far.</p>
+      <div class="row">
+        <div style="flex:3;">
+          <label>Label for this week (optional)</label>
+          <input type="text" id="week-label-input" placeholder="e.g. Preseason Week 2, Week 5" value="${(state.settings.weekLabels && state.settings.weekLabels[String(week)]) || ''}">
+        </div>
       </div>
-      <div class="field-note">Locking prevents further lineup edits — do this before games kick off. Starting a new week keeps this week's history and opens a fresh, empty week.</div>
+      <div class="field-note">Shows in place of "Week ${week}" everywhere in the app. Preseason weeks are pre-labeled; regular season weeks default to plain "Week N" unless you set something here.</div>
+      <div class="btn-row">
+        <button class="btn btn-ghost" id="save-week-label">Save Label</button>
+        <button class="btn btn-ghost" id="toggle-lock">${state.settings.weekLocked ? 'Unlock this week' : 'Lock this week'}</button>
+        <button class="btn btn-primary" id="advance-week">Start ${weekDisplayLabel(week+1)}</button>
+      </div>
+      <div class="field-note">Locking prevents further lineup edits — do this before games kick off. Starting a new week keeps this week's history and opens a fresh, empty week. Preseason weeks' scores don't carry into the season-long total — only Week 1 onward does.</div>
     </div>
 
     <div class="card">
@@ -903,7 +945,7 @@ function renderCommishTab(){
     </div>
 
     <div class="card">
-      <h2>Enter Week ${week} scores</h2>
+      <h2>Enter scores — ${weekDisplayLabel(week)}</h2>
       ${scorable.length ? `
         <table>
           <thead><tr><th>Player</th><th>Pos</th><th style="text-align:right; width:140px;">Points</th></tr></thead>
@@ -1116,6 +1158,18 @@ function attachHandlers(){
     if(checkBackendRosterBtn){
       checkBackendRosterBtn.onclick = ()=> checkBackendRoster(true);
     }
+    const saveWeekLabelBtn = document.getElementById('save-week-label');
+    if(saveWeekLabelBtn){
+      saveWeekLabelBtn.onclick = async ()=>{
+        const label = document.getElementById('week-label-input').value.trim();
+        if(!state.settings.weekLabels) state.settings.weekLabels = {};
+        const key = String(state.settings.currentWeek);
+        if(label) state.settings.weekLabels[key] = label;
+        else delete state.settings.weekLabels[key];
+        const ok = await sset('settings', state.settings);
+        if(ok){ toast(label ? `Week label set to "${label}".` : 'Week label cleared.'); render(); }
+      };
+    }
     const toggleLockBtn = document.getElementById('toggle-lock');
     if(toggleLockBtn){
       toggleLockBtn.onclick = async ()=>{
@@ -1128,7 +1182,8 @@ function attachHandlers(){
     if(advanceBtn){
       advanceBtn.onclick = async ()=>{
         const newWeek = state.settings.currentWeek + 1;
-        if(!confirm('Start Week ' + newWeek + '? This opens a fresh, empty week. Last week\u2019s lineups and scores stay saved in history.')) return;
+        const newLabel = weekDisplayLabel(newWeek);
+        if(!confirm('Start ' + newLabel + '? This opens a fresh, empty week. Last week\u2019s lineups and scores stay saved in history.')) return;
         state.settings.currentWeek = newWeek;
         state.settings.weekLocked = false;
         state.weeks.push(newWeek);
@@ -1137,7 +1192,7 @@ function attachHandlers(){
         state.draft = {};
         state.managerName = '';
         await loadCurrentWeekData();
-        toast('Week ' + newWeek + ' is open.');
+        toast(newLabel + ' is open.');
         render();
       };
     }
@@ -1150,7 +1205,7 @@ function attachHandlers(){
         });
         const w = state.settings.currentWeek;
         const ok = await sset('week:'+w+':scores', state.scores);
-        if(ok){ state.weekCache[w] = { ...(state.weekCache[w]||{}), scores: state.scores }; toast('Scores saved for Week ' + w + '.'); }
+        if(ok){ state.weekCache[w] = { ...(state.weekCache[w]||{}), scores: state.scores }; toast('Scores saved for ' + weekDisplayLabel(w) + '.'); }
       };
     }
     const addPlayerBtn = document.getElementById('add-player');

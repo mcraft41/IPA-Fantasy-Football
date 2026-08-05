@@ -948,8 +948,13 @@ function renderCommishTab(){
       </table>
       <div class="btn-row"><button class="btn btn-ghost" id="save-salaries">Save Changes</button></div>
       <div class="divider"></div>
-      <h3>Bulk import players</h3>
-      <p class="muted">Run <code>node nfl_stats_sync.js roster --season 2026</code> and paste the JSON file it writes here to refresh the whole pool with current active rosters and team codes. Matches by player name — existing players get their salary and team updated, new players get added. Nobody's history or past lineups are affected.</p>
+      <h3>Weekly NFL roster update</h3>
+      <p class="muted">Pulls the current active roster straight from nflverse (free, public NFL stats data) and merges it into the pool below — new call-ups and trades get added, existing players get their salary and team refreshed. Nobody's lineup history is affected. Run this once a week to keep the pool current.</p>
+      <div class="btn-row"><button class="btn btn-primary" id="run-roster-refresh">Run Complete NFL Roster Update</button></div>
+      <div id="roster-refresh-status" class="field-note" style="margin-top:10px;"></div>
+      <div class="divider"></div>
+      <h3>Bulk import players (manual fallback)</h3>
+      <p class="muted">If the one-click update above can't reach nflverse for some reason, run <code>node nfl_stats_sync.js roster --season 2026</code> yourself and paste the JSON file it writes here instead. Same merge behavior either way.</p>
       <label>Paste roster JSON</label>
       <textarea id="import-players-json" rows="5" style="width:100%; background:rgba(0,0,0,0.25); border:1px solid var(--border); color:var(--chalk); border-radius:8px; padding:10px 12px; font-family:'Space Mono', monospace; font-size:12px;" placeholder='[{"id":"p_josh_allen","name":"Josh Allen","pos":"QB","team":"BUF","salary":8900}, ...]'></textarea>
       <div class="btn-row"><button class="btn btn-ghost" id="apply-import-players">Import &amp; Merge Players</button></div>
@@ -1210,6 +1215,39 @@ function attachHandlers(){
         if(!Array.isArray(list)){ toast('Expected a JSON array of players.', true); return; }
         const { ok, added, updated } = await mergePlayersList(list);
         if(ok){ toast('Imported: ' + added + ' new player' + (added===1?'':'s') + ', ' + updated + ' updated.'); render(); }
+      };
+    }
+
+    const rosterRefreshBtn = document.getElementById('run-roster-refresh');
+    if(rosterRefreshBtn){
+      rosterRefreshBtn.onclick = async ()=>{
+        const statusEl = document.getElementById('roster-refresh-status');
+        rosterRefreshBtn.disabled = true;
+        rosterRefreshBtn.textContent = 'Updating\u2026 this can take up to 30 seconds';
+        statusEl.textContent = 'Pulling the current active roster from nflverse\u2026';
+        statusEl.style.color = '';
+        try{
+          const res = await fetch('/api/roster/live-refresh', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ season: state.settings.season }),
+          });
+          const body = await res.json();
+          if(!res.ok || !body.ok) throw new Error(body.error || ('HTTP ' + res.status));
+          state.players = await sget('players') || state.players;
+          render();
+          const freshStatusEl = document.getElementById('roster-refresh-status');
+          if(freshStatusEl) freshStatusEl.textContent = `Done — ${body.added} new player${body.added===1?'':'s'} added, ${body.updated} updated. ${body.total} total in the pool now.`;
+          toast('Roster update complete.');
+        }catch(e){
+          if(statusEl){
+            statusEl.textContent = 'Roster update failed: ' + e.message + ' \u2014 you can use the manual paste-import below instead.';
+            statusEl.style.color = '#ff9aa2';
+          }
+          rosterRefreshBtn.disabled = false;
+          rosterRefreshBtn.textContent = 'Run Complete NFL Roster Update';
+          toast('Roster update failed — see details below.', true);
+        }
       };
     }
   }

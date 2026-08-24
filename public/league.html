@@ -468,6 +468,7 @@ const SEED_PLAYERS = [
 let state = {
   tab:'lineup',
   managerName:'',
+  managerPin:'',
   isAdmin:false,
   settings:null,
   players:[],
@@ -589,17 +590,26 @@ function renderLineupTab(){
   const over = spend > cap;
   const pct = Math.min(100, (spend/cap)*100);
 
+  // Once a player's real NFL game has been played (a score has been entered for them
+  // this week), they're locked into whatever slot they're currently sitting in — no
+  // swapping them out, and no adding them fresh into a still-open slot either, since
+  // that would mean picking with the outcome already known.
+  const playedIds = new Set(Object.keys(state.scores));
+
   const slotsHtml = SLOTS.map(s=>{
     const pid = state.draft[s.key];
     const p = pid ? playerById(pid) : null;
-    const opts = eligiblePlayers(s.pos).map(pl=>{
-      const sel = pl.id===pid ? 'selected' : '';
-      return `<option value="${pl.id}" ${sel}>${pl.name} (${pl.team}) — ${money(pl.salary)}</option>`;
-    }).join('');
+    const slotLocked = pid && playedIds.has(pid);
+    const opts = eligiblePlayers(s.pos)
+      .filter(pl => pl.id === pid || !playedIds.has(pl.id)) // hide already-played players except the one already sitting here
+      .map(pl=>{
+        const sel = pl.id===pid ? 'selected' : '';
+        return `<option value="${pl.id}" ${sel}>${pl.name} (${pl.team}) — ${money(pl.salary)}</option>`;
+      }).join('');
     return `
       <div class="slot">
-        <div class="slot-label">${s.label}</div>
-        <select data-slot="${s.key}" ${state.settings.weekLocked ? 'disabled' : ''}>
+        <div class="slot-label">${s.label}${slotLocked ? ' <span class="pos-tag" style="margin-left:6px;">PLAYED — LOCKED</span>' : ''}</div>
+        <select data-slot="${s.key}" ${(state.settings.weekLocked || slotLocked) ? 'disabled' : ''}>
           <option value="">— choose player —</option>
           ${opts}
         </select>
@@ -620,6 +630,10 @@ function renderLineupTab(){
       <input type="text" id="manager-name" placeholder="e.g. Marcus C." value="${state.managerName || ''}" ${state.settings.weekLocked ? '' : ''}>
       <div class="field-note">Use the same name each week so your season total tracks correctly. Multiple people can pick the same player — it's your salary cap that keeps things fair.</div>
 
+      <label style="margin-top:14px;">4-digit PIN</label>
+      <input type="text" id="manager-pin" inputmode="numeric" maxlength="4" placeholder="1234" value="${state.managerPin || ''}" style="max-width:120px; letter-spacing:4px;">
+      <div class="field-note">First time using this name? Whatever PIN you type here becomes yours going forward — remember it. Using an existing name? You'll need to enter the same PIN you used before, or your changes won't save.</div>
+
       <div class="divider"></div>
 
       <div class="cap-meter">
@@ -635,6 +649,7 @@ function renderLineupTab(){
       </div>
 
       <div class="slots">${slotsHtml}</div>
+      ${playedIds.size ? `<div class="field-note" style="margin-top:8px;">Players marked "PLAYED — LOCKED" have already had their game scored this week and can't be swapped out. Empty slots are still open if you haven't filled every position yet.</div>` : ''}
 
       <div class="btn-row">
         <button class="btn btn-primary" id="submit-lineup" ${state.settings.weekLocked ? 'disabled' : ''}>
@@ -642,6 +657,21 @@ function renderLineupTab(){
         </button>
         ${existing ? `<span class="field-note" style="align-self:center;">Last saved ${new Date(existing.submittedAt).toLocaleString()}</span>` : ''}
       </div>
+    </div>
+
+    <div class="card">
+      <h2>My past weeks</h2>
+      <p class="muted">See your own lineup and each player's score from a previous week.</p>
+      <div class="row">
+        <div>
+          <label>Week</label>
+          <select id="myhist-week">
+            ${state.weeks.filter(w=>w!==state.settings.currentWeek).map(w=>`<option value="${w}">${weekDisplayLabel(w)}</option>`).join('') || '<option value="">No past weeks yet</option>'}
+          </select>
+        </div>
+      </div>
+      <div class="btn-row"><button class="btn btn-ghost" id="myhist-view">View</button></div>
+      <div id="myhist-table" style="margin-top:12px;"></div>
     </div>
   `;
 }
@@ -653,25 +683,88 @@ async function submitLineup(){
   if(!name){ toast('Enter your name first.', true); return; }
   state.managerName = name;
 
+  const pin = (document.getElementById('manager-pin').value || '').trim();
+  if(!/^\d{4}$/.test(pin)){ toast('Enter a 4-digit PIN (numbers only).', true); return; }
+  state.managerPin = pin;
+
   const missing = SLOTS.filter(s=>!state.draft[s.key]);
   if(missing.length){ toast('Fill every roster slot before submitting.', true); return; }
 
   const ids = SLOTS.map(s=>state.draft[s.key]);
   if(new Set(ids).size !== ids.length){ toast("You can't select the same player in more than one slot this week.", true); return; }
 
+  // Players whose real game already happened this week are locked into whatever slot
+  // they're currently in — you can still fill OTHER empty slots, just not swap these out.
+  const lockedIds = new Set(Object.keys(state.scores));
+  for(const s of SLOTS){
+    const original = state.lineups[name] && state.lineups[name].slots[s.key];
+    if(original && lockedIds.has(original) && state.draft[s.key] !== original){
+      toast(`${playerById(original)?.name || 'That player'} already played this week and can't be swapped out of ${s.label}.`, true);
+      return;
+    }
+  }
+
   const spend = computeLineupSpend(state.draft);
   if(spend > state.settings.salaryCap){ toast('Over the salary cap — trim your lineup.', true); return; }
 
   const week = state.settings.currentWeek;
-  const lineups = await sget('week:'+week+':lineups') || {};
-  lineups[name] = { slots: {...state.draft}, submittedAt: new Date().toISOString() };
-  const ok = await sset('week:'+week+':lineups', lineups);
-  if(ok){
-    state.lineups = lineups;
-    state.weekCache[week] = { ...(state.weekCache[week]||{}), lineups };
-    toast('Lineup saved for ' + weekDisplayLabel(week) + '.');
+  try{
+    const res = await fetch('/api/lineup/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ week, managerName: name, pin, slots: {...state.draft} }),
+    });
+    const body = await res.json();
+    if(!res.ok || !body.ok){
+      toast(body.error || 'Could not save your lineup.', true);
+      return;
+    }
+    try{ localStorage.setItem('capRoomPin:' + name.toLowerCase(), pin); }catch(e){ /* private browsing etc — fine, just means re-typing next time */ }
+    state.lineups[name] = { slots: {...state.draft}, submittedAt: new Date().toISOString() };
+    state.weekCache[week] = { ...(state.weekCache[week]||{}), lineups: state.lineups };
+    toast(body.isNewName ? `Lineup saved — this PIN is now set for "${name}".` : ('Lineup saved for ' + weekDisplayLabel(week) + '.'));
     render();
+  }catch(e){
+    toast('Could not reach the server to save your lineup. Try again in a moment.', true);
   }
+}
+
+async function renderMyHistoryTable(){
+  const container = document.getElementById('myhist-table');
+  if(!container) return;
+  const name = state.managerName;
+  const weekSel = document.getElementById('myhist-week');
+  const week = weekSel && weekSel.value !== '' ? parseInt(weekSel.value, 10) : null;
+
+  if(!name){ container.innerHTML = '<div class="muted">Enter your name above first.</div>'; return; }
+  if(week == null){ container.innerHTML = '<div class="muted">No past weeks to show yet.</div>'; return; }
+
+  container.innerHTML = '<div class="muted">Loading…</div>';
+  const data = await getWeekData(week);
+  const entry = data.lineups[name];
+  if(!entry){
+    container.innerHTML = `<div class="muted">You didn\u2019t submit a lineup for ${weekDisplayLabel(week)}.</div>`;
+    return;
+  }
+  const rows = SLOTS.map(s=>{
+    const pid = entry.slots[s.key];
+    const p = pid ? playerById(pid) : null;
+    const pts = pid ? (data.scores[pid] ?? null) : null;
+    return `<tr>
+      <td>${s.label}</td>
+      <td>${p ? p.name : '<span class="muted">—</span>'}</td>
+      <td>${p ? `<span class="pos-tag">${p.pos} · ${p.team}</span>` : ''}</td>
+      <td style="text-align:right;">${pts==null ? '<span class="muted">not scored</span>' : pts}</td>
+    </tr>`;
+  }).join('');
+  const total = computeManagerWeekScore(entry.slots, data.scores);
+  container.innerHTML = `
+    <table>
+      <thead><tr><th>Slot</th><th>Player</th><th>Team</th><th style="text-align:right;">Points</th></tr></thead>
+      <tbody>${rows}</tbody>
+      <tfoot><tr><td colspan="3" style="text-align:right; font-weight:700;">Total</td><td style="text-align:right; font-weight:700;">${total}</td></tr></tfoot>
+    </table>
+  `;
 }
 
 /* ---------- LEADERBOARD TAB ---------- */
@@ -949,7 +1042,11 @@ function renderCommishTab(){
 
     <div class="card">
       <h2>Weekly stats sync</h2>
-      <p class="muted">Run the companion script (<code>node nfl_stats_sync.js stats --backend &lt;this site's URL&gt; --key your-secret</code>) after games finish, then click below to pull it in — no copy/paste needed. Leave the URL field blank to sync from this same server (the normal case); only fill it in if your stats script pushes to a <i>different</i> server than this one.</p>
+      <p class="muted">Pulls real stats from nflverse for the current week and fills in the score boxes below for review — no script, no copy/paste. You still click Save Scores to make it official.</p>
+      <div class="btn-row"><button class="btn btn-primary" id="run-stats-refresh">Run Stats Update Now</button></div>
+      <div id="stats-refresh-status" class="field-note" style="margin-top:10px;"></div>
+      <div class="divider"></div>
+      <p class="muted">Prefer the manual route? Run the companion script (<code>node nfl_stats_sync.js stats --backend &lt;this site's URL&gt; --key your-secret</code>) after games finish, then click below to pull it in. Leave the URL field blank to sync from this same server (the normal case); only fill it in if your stats script pushes to a <i>different</i> server than this one.</p>
       <div class="row">
         <div style="flex:3;"><label>Stats source URL (optional — blank uses this server)</label><input type="text" id="set-backend-url" placeholder="Leave blank unless using a separate server" value="${state.settings.backendUrl||''}"></div>
       </div>
@@ -1034,7 +1131,14 @@ function renderCommishTab(){
       <div class="btn-row"><button class="btn btn-ghost" id="save-salaries">Save Changes</button></div>
       <div class="divider"></div>
       <h3>Weekly NFL roster update</h3>
-      <p class="muted">Pulls the current active roster straight from nflverse (free, public NFL stats data) and merges it into the pool below — new call-ups and trades get added, existing players get their salary and team refreshed. Nobody's lineup history is affected. Run this once a week to keep the pool current.</p>
+      <p class="muted">Pulls the current active roster straight from nflverse (free, public NFL stats data) and merges it into the pool below — new call-ups and trades get added, existing players get their team refreshed. Nobody's lineup history is affected. Run this once a week to keep the pool current.</p>
+      <div class="row" style="align-items:center;">
+        <label style="display:flex; align-items:center; gap:8px; font-weight:400;">
+          <input type="checkbox" id="keep-current-salary" checked style="width:auto;">
+          Keep current salaries (recommended) — only refresh team/roster status, don't overwrite prices
+        </label>
+      </div>
+      <div class="field-note">Unchecking this overwrites existing players' salaries too, using nflverse-derived pricing. A live DraftKings salary feed isn't something this can reliably pull — DraftKings doesn't publish a stable public API for it, so "real-time DK pricing" would mean scraping an undocumented endpoint that could silently break. This uses the same stable nflverse-based pricing model instead, and is upfront about that rather than pretending otherwise.</div>
       <div class="btn-row"><button class="btn btn-primary" id="run-roster-refresh">Run Complete NFL Roster Update</button></div>
       <div id="roster-refresh-status" class="field-note" style="margin-top:10px;"></div>
       <div class="divider"></div>
@@ -1132,14 +1236,25 @@ function attachHandlers(){
       nameInput.onchange = ()=>{
         const name = nameInput.value.trim();
         state.managerName = name;
-        if(name && state.lineups[name]){ state.draft = {...state.lineups[name].slots}; render(); }
+        if(name && state.lineups[name]){ state.draft = {...state.lineups[name].slots}; }
+        let rememberedPin = '';
+        try{ rememberedPin = localStorage.getItem('capRoomPin:' + name.toLowerCase()) || ''; }catch(e){ /* fine */ }
+        state.managerPin = rememberedPin;
+        render();
       };
+    }
+    const pinInput = document.getElementById('manager-pin');
+    if(pinInput){
+      pinInput.oninput = ()=>{ pinInput.value = pinInput.value.replace(/\D/g,'').slice(0,4); state.managerPin = pinInput.value; };
     }
     document.querySelectorAll('[data-slot]').forEach(sel=>{
       sel.onchange = ()=>{ state.draft[sel.dataset.slot] = sel.value || null; render(); };
     });
     const submitBtn = document.getElementById('submit-lineup');
     if(submitBtn) submitBtn.onclick = submitLineup;
+
+    const myhistBtn = document.getElementById('myhist-view');
+    if(myhistBtn) myhistBtn.onclick = renderMyHistoryTable;
   }
 
   if(state.tab==='leaderboard'){
@@ -1242,13 +1357,17 @@ function attachHandlers(){
     const saveScoresBtn = document.getElementById('save-scores');
     if(saveScoresBtn){
       saveScoresBtn.onclick = async ()=>{
+        // Only record a score for inputs the commissioner actually filled in — a blank
+        // box means "not scored yet," not "confirmed zero." This also matters for the
+        // per-player lock: only players with a real recorded score count as "played."
         document.querySelectorAll('.score-input').forEach(inp=>{
-          const val = inp.value === '' ? 0 : parseFloat(inp.value);
-          state.scores[inp.dataset.pid] = isNaN(val) ? 0 : val;
+          if(inp.value === ''){ delete state.scores[inp.dataset.pid]; return; }
+          const val = parseFloat(inp.value);
+          if(!isNaN(val)) state.scores[inp.dataset.pid] = val;
         });
         const w = state.settings.currentWeek;
         const ok = await sset('week:'+w+':scores', state.scores);
-        if(ok){ state.weekCache[w] = { ...(state.weekCache[w]||{}), scores: state.scores }; toast('Scores saved for ' + weekDisplayLabel(w) + '.'); }
+        if(ok){ state.weekCache[w] = { ...(state.weekCache[w]||{}), scores: state.scores }; toast('Scores saved for ' + weekDisplayLabel(w) + '.'); render(); }
       };
     }
     const addPlayerBtn = document.getElementById('add-player');
@@ -1320,6 +1439,7 @@ function attachHandlers(){
     if(rosterRefreshBtn){
       rosterRefreshBtn.onclick = async ()=>{
         const statusEl = document.getElementById('roster-refresh-status');
+        const keepCurrentSalary = document.getElementById('keep-current-salary').checked;
         rosterRefreshBtn.disabled = true;
         rosterRefreshBtn.textContent = 'Updating\u2026 this can take up to 30 seconds';
         statusEl.textContent = 'Pulling the current active roster from nflverse\u2026';
@@ -1328,14 +1448,14 @@ function attachHandlers(){
           const res = await fetch('/api/roster/live-refresh', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ season: state.settings.season }),
+            body: JSON.stringify({ season: state.settings.season, keepCurrentSalary }),
           });
           const body = await res.json();
           if(!res.ok || !body.ok) throw new Error(body.error || ('HTTP ' + res.status));
           state.players = await sget('players') || state.players;
           render();
           const freshStatusEl = document.getElementById('roster-refresh-status');
-          if(freshStatusEl) freshStatusEl.textContent = `Done — ${body.added} new player${body.added===1?'':'s'} added, ${body.updated} updated. ${body.total} total in the pool now.`;
+          if(freshStatusEl) freshStatusEl.textContent = `Done — ${body.added} new player${body.added===1?'':'s'} added, ${body.updated} updated (${keepCurrentSalary ? 'salaries kept as-is' : 'salaries refreshed too'}). ${body.total} total in the pool now.`;
           toast('Roster update complete.');
         }catch(e){
           if(statusEl){
@@ -1345,6 +1465,42 @@ function attachHandlers(){
           rosterRefreshBtn.disabled = false;
           rosterRefreshBtn.textContent = 'Run Complete NFL Roster Update';
           toast('Roster update failed — see details below.', true);
+        }
+      };
+    }
+
+    const statsRefreshBtn = document.getElementById('run-stats-refresh');
+    if(statsRefreshBtn){
+      statsRefreshBtn.onclick = async ()=>{
+        const statusEl = document.getElementById('stats-refresh-status');
+        statsRefreshBtn.disabled = true;
+        statsRefreshBtn.textContent = 'Fetching this week\u2019s stats\u2026';
+        statusEl.textContent = 'Pulling real stats from nflverse for ' + weekDisplayLabel(state.settings.currentWeek) + '\u2026';
+        statusEl.style.color = '';
+        try{
+          const res = await fetch('/api/stats/live-refresh', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ season: state.settings.season, week: state.settings.currentWeek }),
+          });
+          const body = await res.json();
+          if(!res.ok || !body.ok) throw new Error(body.error || ('HTTP ' + res.status));
+          Object.assign(state.scores, body.scoresByPlayerId);
+          render();
+          const freshStatusEl = document.getElementById('stats-refresh-status');
+          let msg = `Filled in ${body.matched} player score${body.matched===1?'':'s'} below — review, then click Save Scores.`;
+          if(body.unmatchedCount) msg += ` (${body.unmatchedCount} name${body.unmatchedCount===1?'':'s'} from nflverse didn\u2019t match anyone in your pool.)`;
+          if(body.dstNote) msg += ' ' + body.dstNote;
+          if(freshStatusEl) freshStatusEl.textContent = msg;
+          toast('Stats pulled — scroll down to review and save.');
+        }catch(e){
+          if(statusEl){
+            statusEl.textContent = 'Stats update failed: ' + e.message + ' \u2014 you can use the manual paste-import below instead.';
+            statusEl.style.color = '#ff9aa2';
+          }
+          statsRefreshBtn.disabled = false;
+          statsRefreshBtn.textContent = 'Run Stats Update Now';
+          toast('Stats update failed — see details below.', true);
         }
       };
     }

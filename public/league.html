@@ -544,7 +544,21 @@ async function getWeekData(w){
 }
 
 function playerById(id){ return state.players.find(p=>p.id===id); }
-function eligiblePlayers(posArr){ return state.players.filter(p=>posArr.includes(p.pos)).sort((a,b)=>b.salary-a.salary); }
+
+// Extracts a sortable "last name" from a full name, handling common suffixes (Jr.,
+// Sr., II-VI) by skipping past them rather than sorting "Aaron Jones Sr." under S.
+// Multi-word last names (e.g. "Amon-Ra St. Brown") fall back to just the final word,
+// which is still where someone would naturally look for the player.
+const NAME_SUFFIXES = new Set(['jr','jr.','sr','sr.','ii','iii','iv','v','vi']);
+function lastNameKey(name){
+  const parts = (name || '').trim().split(/\s+/);
+  let idx = parts.length - 1;
+  while(idx > 0 && NAME_SUFFIXES.has(parts[idx].toLowerCase().replace(/\.$/,''))) idx--;
+  return (parts[idx] || name || '').toLowerCase();
+}
+function byLastName(a, b){ return lastNameKey(a.name).localeCompare(lastNameKey(b.name)) || a.name.localeCompare(b.name); }
+
+function eligiblePlayers(posArr){ return state.players.filter(p=>posArr.includes(p.pos)).sort(byLastName); }
 
 function computeLineupSpend(draft){
   return SLOTS.reduce((sum,s)=>{
@@ -858,7 +872,7 @@ function renderPlayersTab(){
   const filters = ['ALL', ...POS_ORDER];
   const list = state.players
     .filter(p=> state.playerPosFilter==='ALL' || p.pos===state.playerPosFilter)
-    .sort((a,b)=> a.pos.localeCompare(b.pos) || b.salary-a.salary);
+    .sort((a,b)=> a.pos.localeCompare(b.pos) || byLastName(a,b));
 
   return `
     <div class="card">
@@ -1018,7 +1032,7 @@ function renderCommishTab(){
   const managers = Object.keys(state.lineups);
   const scorable = [...new Set(Object.values(state.lineups).flatMap(l=>Object.values(l.slots)))]
     .map(id=>playerById(id)).filter(Boolean)
-    .sort((a,b)=>a.pos.localeCompare(b.pos) || b.salary-a.salary);
+    .sort((a,b)=>a.pos.localeCompare(b.pos) || byLastName(a,b));
 
   return `
     <div class="card">
@@ -1118,7 +1132,7 @@ function renderCommishTab(){
       <table>
         <thead><tr><th>Player</th><th>Team</th><th>Pos</th><th style="text-align:right;">Salary</th><th></th></tr></thead>
         <tbody>
-          ${state.players.slice().sort((a,b)=>a.pos.localeCompare(b.pos)||b.salary-a.salary).map(p=>`
+          ${state.players.slice().sort((a,b)=>a.pos.localeCompare(b.pos)||byLastName(a,b)).map(p=>`
             <tr>
               <td>${p.name}</td>
               <td><input type="text" class="edit-team" data-pid="${p.id}" value="${p.team||''}" style="width:64px; text-transform:uppercase;" maxlength="4"></td>

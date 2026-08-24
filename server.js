@@ -28,10 +28,21 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.SYNC_API_KEY || 'change-me';
 const DB_FILE = path.join(__dirname, 'data.json');
+
+// Simple one-way hash for 4-digit lineup PINs. This is NOT meant to be bank-grade
+// security — it's just enough to stop someone casually typing your name and editing
+// your lineup for a laugh. A salted SHA-256 is plenty for that; anyone who really
+// wants to brute-force a 4-digit PIN against a hash could, but the whole app has no
+// login system to begin with, so this matches the existing trust model.
+const PIN_SALT = 'cap-room-pin-v1';
+function hashPin(pin) {
+  return crypto.createHash('sha256').update(PIN_SALT + ':' + String(pin)).digest('hex');
+}
 
 function loadDB() {
   try {
@@ -79,15 +90,6 @@ function readBody(req) {
     });
     req.on('error', reject);
   });
-}
-
-function requireApiKey(req, res) {
-  const key = req.headers['x-api-key'];
-  if (key !== API_KEY) {
-    sendJSON(res, 401, { error: 'Missing or incorrect X-Api-Key header.' });
-    return false;
-  }
-  return true;
 }
 
 /* ---------------------------------------------------------------------------
@@ -199,16 +201,20 @@ async function fetchLiveRoster(season) {
 
 // Merges a freshly-pulled roster into the league's existing player pool: matches by
 // name (case-insensitive) so existing players keep their id (their history/lineups
-// stay valid) and just get their salary/team refreshed; anyone new gets added.
-function mergeRoster(existingPlayers, freshPlayers) {
+// stay valid). By default (keepCurrentSalary=true) an existing player's salary is left
+// alone — only team/pos refresh, and new players get nflverse-derived salaries. Set
+// keepCurrentSalary=false to also overwrite existing players' salaries from the fresh
+// pull (nflverse-derived, since a live DraftKings salary feed isn't something this can
+// reliably do — see fetchDraftKingsSalaries below for why).
+function mergeRoster(existingPlayers, freshPlayers, keepCurrentSalary) {
   const byName = new Map(existingPlayers.map(p => [p.name.toLowerCase(), p]));
   let added = 0, updated = 0;
   freshPlayers.forEach(fp => {
     const existing = byName.get(fp.name.toLowerCase());
     if (existing) {
-      existing.salary = fp.salary;
       existing.team = fp.team;
       existing.pos = fp.pos;
+      if (!keepCurrentSalary) existing.salary = fp.salary;
       updated++;
     } else {
       existingPlayers.push({ ...fp });
@@ -217,6 +223,92 @@ function mergeRoster(existingPlayers, freshPlayers) {
     }
   });
   return { players: existingPlayers, added, updated };
+}
+
+// DraftKings salaries were requested as a "real-time cost" source, but DraftKings has
+// no public, documented, stable API for this — their salary data lives behind contest
+// pages that require a live draft-group ID (which changes constantly) and isn't meant
+// for outside scraping. Rather than build something that looks like it works but is
+// actually fetching from an undocumented endpoint that could break or get blocked at
+// any time with no warning, this returns null and the roster-refresh endpoint falls
+// back to nflverse-derived salaries (which ARE a stable, intended-for-this public
+// dataset) whenever "keep current salary" is turned off. If DraftKings publishes an
+// official way to pull this, this is the function to fill in.
+async function fetchDraftKingsSalaries() {
+  return null;
+}
+
+/* ---------------------------------------------------------------------------
+ * LIVE STATS REFRESH — one-click "run this week's stats" for the commissioner.
+ * Pulls real game stats from nflverse (offense via player_stats' fantasy_points_ppr
+ * column, which already matches standard PPR scoring; team defense via the schedules
+ * file, scored on points-allowed only — sacks/INTs/return TDs aren't in a single clean
+ * nflverse file, so those aren't included in the automated pull. The commissioner can
+ * still hand-adjust any DST score after running this, same as always.
+ * ------------------------------------------------------------------------- */
+
+// This app's week numbers: preseason weeks are -2/-1/0 (Preseason Week 1/2/3), then the
+// regular season starts at 1. nflverse numbers preseason weeks 1/2/3 separately from
+// regular season weeks 1+, with a season_type column distinguishing them.
+function appWeekToNflverse(appWeek) {
+  if (appWeek <= 0) return { seasonType: 'PRE', nflWeek: appWeek + 3 };
+  return { seasonType: 'REG', nflWeek: appWeek };
+}
+
+const POINTS_ALLOWED_TIER = (pa) => {
+  if (pa === 0) return 10;
+  if (pa <= 6) return 7;
+  if (pa <= 13) return 4;
+  if (pa <= 20) return 1;
+  if (pa <= 27) return 0;
+  if (pa <= 34) return -1;
+  return -4;
+};
+
+async function fetchWeeklyFantasyScores(season, appWeek) {
+  const { seasonType, nflWeek } = appWeekToNflverse(appWeek);
+  const scoresByName = {};
+
+  // Offense: player_stats already carries a standard-PPR fantasy_points_ppr column.
+  const statRows = await downloadCSV('player_stats', `player_stats_${season}.csv`);
+  statRows.forEach(r => {
+    if (String(r.season) !== String(season)) return;
+    if (String(r.week) !== String(nflWeek)) return;
+    if ((r.season_type || r.game_type || '') !== seasonType) return;
+    const name = r.player_display_name || r.player_name;
+    const pts = parseFloat(r.fantasy_points_ppr);
+    if (name && !isNaN(pts)) scoresByName[name] = Math.round(pts * 10) / 10;
+  });
+
+  // Defense: points-allowed only, from that week's final scores.
+  let dstNote = null;
+  try {
+    const gameRows = await downloadCSV('schedules', 'games.csv');
+    gameRows.forEach(r => {
+      if (String(r.season) !== String(season)) return;
+      if (String(r.week) !== String(nflWeek)) return;
+      if ((r.game_type || '') !== seasonType) return;
+      const homeScore = parseInt(r.home_score, 10), awayScore = parseInt(r.away_score, 10);
+      if (isNaN(homeScore) || isNaN(awayScore)) return; // game hasn't been played/finalized yet
+      const homeName = TEAM_TO_DST_NAME[r.home_team];
+      const awayName = TEAM_TO_DST_NAME[r.away_team];
+      if (homeName) scoresByName[homeName] = POINTS_ALLOWED_TIER(awayScore);
+      if (awayName) scoresByName[awayName] = POINTS_ALLOWED_TIER(homeScore);
+    });
+  } catch (e) {
+    dstNote = 'Could not fetch team defense scores this run (offense scores above are still good): ' + e.message;
+  }
+
+  return { scoresByName, seasonType, nflWeek, dstNote };
+}
+
+function requireApiKey(req, res) {
+  const key = req.headers['x-api-key'];
+  if (key !== API_KEY) {
+    sendJSON(res, 401, { error: 'Missing or incorrect X-Api-Key header.' });
+    return false;
+  }
+  return true;
 }
 
 
@@ -342,17 +434,100 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readBody(req);
       const season = body.season || new Date().getFullYear();
+      const keepCurrentSalary = body.keepCurrentSalary !== false; // default true — see mergeRoster below
       const freshPlayers = await fetchLiveRoster(season);
 
       const db = loadDB();
       const existingPlayers = Array.isArray(db.kv.players) ? db.kv.players : [];
-      const { players, added, updated } = mergeRoster(existingPlayers, freshPlayers);
+      const { players, added, updated } = mergeRoster(existingPlayers, freshPlayers, keepCurrentSalary);
       db.kv.players = players;
       saveDB(db);
 
-      sendJSON(res, 200, { ok: true, season, added, updated, total: players.length, refreshedAt: new Date().toISOString() });
+      sendJSON(res, 200, { ok: true, season, added, updated, total: players.length, keepCurrentSalary, refreshedAt: new Date().toISOString() });
     } catch (e) {
       sendJSON(res, 502, { ok: false, error: 'Could not complete the roster update: ' + e.message });
+    }
+    return;
+  }
+
+  // ---- POST /api/stats/live-refresh  { season, week }  ----
+  // One-click "run this week's stats" for the commissioner. Fetches real stats from
+  // nflverse for the given app week and returns a { playerId: points } map the client
+  // can drop straight into the score-entry table for review before saving. Doesn't
+  // write scores itself — the commissioner still reviews and clicks Save Scores,
+  // same as the manual paste-in flow.
+  if (req.method === 'POST' && url.pathname === '/api/stats/live-refresh') {
+    try {
+      const body = await readBody(req);
+      const season = body.season || new Date().getFullYear();
+      const appWeek = body.week;
+      if (appWeek == null) { sendJSON(res, 400, { ok: false, error: 'Expected { week }.' }); return; }
+
+      const { scoresByName, seasonType, nflWeek, dstNote } = await fetchWeeklyFantasyScores(season, appWeek);
+
+      const db = loadDB();
+      const players = Array.isArray(db.kv.players) ? db.kv.players : [];
+      const byName = new Map(players.map(p => [p.name.toLowerCase(), p.id]));
+      const scoresByPlayerId = {};
+      let matched = 0;
+      const unmatched = [];
+      Object.entries(scoresByName).forEach(([name, pts]) => {
+        const id = byName.get(name.toLowerCase());
+        if (id) { scoresByPlayerId[id] = pts; matched++; }
+        else unmatched.push(name);
+      });
+
+      sendJSON(res, 200, {
+        ok: true, season, appWeek, nflverseSeasonType: seasonType, nflverseWeek: nflWeek,
+        scoresByPlayerId, matched, unmatched: unmatched.slice(0, 30), unmatchedCount: unmatched.length, dstNote,
+      });
+    } catch (e) {
+      sendJSON(res, 502, { ok: false, error: 'Could not complete the stats update: ' + e.message });
+    }
+    return;
+  }
+
+  // ---- POST /api/lineup/save  { week, managerName, pin, slots }  ----
+  // PIN-protected lineup save. First time a manager name is used, whatever 4-digit PIN
+  // comes in becomes that name's PIN going forward. Every save after that must match,
+  // or the request is rejected — this is what stops anyone else from editing someone
+  // else's lineup, while still requiring no account/login to set up in the first place.
+  if (req.method === 'POST' && url.pathname === '/api/lineup/save') {
+    try {
+      const body = await readBody(req);
+      const { week, managerName, pin, slots } = body;
+      if (week == null || !managerName || !slots) {
+        sendJSON(res, 400, { ok: false, error: 'Expected { week, managerName, pin, slots }.' });
+        return;
+      }
+      if (!/^\d{4}$/.test(String(pin || ''))) {
+        sendJSON(res, 400, { ok: false, error: 'PIN must be exactly 4 digits.' });
+        return;
+      }
+
+      const db = loadDB();
+      db.kv.managerPins = db.kv.managerPins || {};
+      const nameKey = managerName.trim().toLowerCase();
+      const incomingHash = hashPin(pin);
+      const existingHash = db.kv.managerPins[nameKey];
+
+      if (existingHash && existingHash !== incomingHash) {
+        sendJSON(res, 403, { ok: false, error: 'Incorrect PIN for this name. If this isn\u2019t your first time using this name, double-check your PIN.' });
+        return;
+      }
+      if (!existingHash) {
+        db.kv.managerPins[nameKey] = incomingHash; // first use of this name — this PIN is now theirs
+      }
+
+      const lineupsKey = 'week:' + week + ':lineups';
+      const lineups = db.kv[lineupsKey] || {};
+      lineups[managerName] = { slots, submittedAt: new Date().toISOString() };
+      db.kv[lineupsKey] = lineups;
+      saveDB(db);
+
+      sendJSON(res, 200, { ok: true, isNewName: !existingHash });
+    } catch (e) {
+      sendJSON(res, 400, { ok: false, error: 'Invalid request: ' + e.message });
     }
     return;
   }

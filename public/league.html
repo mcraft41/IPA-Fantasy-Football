@@ -479,6 +479,7 @@ let state = {
   draft:{},
   lbScope:'week',
   playerPosFilter:'ALL',
+  scoreEntryWeek:null, // which week the Commissioner's "Enter scores" card is showing — defaults to current week, but can look back
 };
 
 function money(n){ return '$' + Math.round(n).toLocaleString('en-US'); }
@@ -781,6 +782,58 @@ async function renderMyHistoryTable(){
   `;
 }
 
+async function renderScoreEntryTable(){
+  const container = document.getElementById('score-entry-table');
+  if(!container) return;
+  const weekSel = document.getElementById('score-entry-week');
+  const week = weekSel && weekSel.value !== '' ? parseInt(weekSel.value, 10) : state.settings.currentWeek;
+  state.scoreEntryWeek = week;
+
+  container.innerHTML = '<div class="muted">Loading…</div>';
+  const data = await getWeekData(week);
+  const scorable = [...new Set(Object.values(data.lineups).flatMap(l=>Object.values(l.slots)))]
+    .map(id=>playerById(id)).filter(Boolean)
+    .sort((a,b)=>a.pos.localeCompare(b.pos) || byLastName(a,b));
+
+  if(!scorable.length){
+    container.innerHTML = `<div class="muted">No lineups were submitted for ${weekDisplayLabel(week)} — nothing to score.</div>`;
+    return;
+  }
+  container.innerHTML = `
+    <table>
+      <thead><tr><th>Player</th><th>Pos</th><th style="text-align:right; width:140px;">Points</th></tr></thead>
+      <tbody>
+        ${scorable.map(p=>`
+          <tr>
+            <td>${p.name}</td>
+            <td><span class="pos-tag">${p.pos}</span></td>
+            <td style="text-align:right;"><input type="number" step="0.1" class="score-input" data-pid="${p.id}" value="${data.scores[p.id] ?? ''}" style="text-align:right; width:120px;"></td>
+          </tr>`).join('')}
+      </tbody>
+    </table>
+    <div class="btn-row"><button class="btn btn-primary" id="save-scores">Save Scores for ${weekDisplayLabel(week)}</button></div>
+  `;
+  const saveBtn = document.getElementById('save-scores');
+  if(saveBtn){
+    saveBtn.onclick = async ()=>{
+      const scoresForWeek = { ...data.scores };
+      document.querySelectorAll('.score-input').forEach(inp=>{
+        if(inp.value === ''){ delete scoresForWeek[inp.dataset.pid]; return; }
+        const val = parseFloat(inp.value);
+        if(!isNaN(val)) scoresForWeek[inp.dataset.pid] = val;
+      });
+      const ok = await sset('week:'+week+':scores', scoresForWeek);
+      if(ok){
+        state.weekCache[week] = { ...(state.weekCache[week]||{}), scores: scoresForWeek };
+        // Keep the Lineup tab's per-player lock in sync if we just scored the active week.
+        if(week === state.settings.currentWeek) state.scores = scoresForWeek;
+        toast('Scores saved for ' + weekDisplayLabel(week) + '.');
+        renderScoreEntryTable();
+      }
+    };
+  }
+}
+
 /* ---------- LEADERBOARD TAB ---------- */
 function renderLeaderboardTab(){
   const weekOptions = state.weeks.map(w=>`<option value="${w}" ${String(w)===String(state.settings.currentWeek) && state.lbScope==='week' ? '' : ''}>${weekDisplayLabel(w)}</option>`).join('');
@@ -1030,9 +1083,6 @@ function renderCommishTab(){
 
   const week = state.settings.currentWeek;
   const managers = Object.keys(state.lineups);
-  const scorable = [...new Set(Object.values(state.lineups).flatMap(l=>Object.values(l.slots)))]
-    .map(id=>playerById(id)).filter(Boolean)
-    .sort((a,b)=>a.pos.localeCompare(b.pos) || byLastName(a,b));
 
   return `
     <div class="card">
@@ -1099,21 +1149,17 @@ function renderCommishTab(){
     </div>
 
     <div class="card">
-      <h2>Enter scores — ${weekDisplayLabel(week)}</h2>
-      ${scorable.length ? `
-        <table>
-          <thead><tr><th>Player</th><th>Pos</th><th style="text-align:right; width:140px;">Points</th></tr></thead>
-          <tbody>
-            ${scorable.map(p=>`
-              <tr>
-                <td>${p.name}</td>
-                <td><span class="pos-tag">${p.pos}</span></td>
-                <td style="text-align:right;"><input type="number" step="0.1" class="score-input" data-pid="${p.id}" value="${state.scores[p.id] ?? ''}" style="text-align:right; width:120px;"></td>
-              </tr>`).join('')}
-          </tbody>
-        </table>
-        <div class="btn-row"><button class="btn btn-primary" id="save-scores">Save Scores</button></div>
-      ` : `<div class="muted">No lineups have been submitted this week yet — nothing to score.</div>`}
+      <div class="flex-between"><h2>Enter scores</h2></div>
+      <div class="row">
+        <div>
+          <label>Week</label>
+          <select id="score-entry-week">
+            ${state.weeks.slice().sort((a,b)=>b-a).map(w=>`<option value="${w}" ${w===(state.scoreEntryWeek ?? week)?'selected':''}>${weekDisplayLabel(w)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="field-note">Defaults to the current week, but you can pick any past week here too — nothing gets erased when you start a new week, this is just how you look back at it.</div>
+      <div id="score-entry-table" style="margin-top:12px;"></div>
     </div>
 
     <div class="card">
@@ -1241,7 +1287,7 @@ async function checkBackendRoster(userInitiated){
 /* ---------- event handlers ---------- */
 function attachHandlers(){
   document.querySelectorAll('#tabs button').forEach(b=>{
-    b.onclick = ()=>{ state.tab = b.dataset.tab; render(); if(state.tab==='leaderboard'){ state.lbWeek = state.lbWeek || state.settings.currentWeek; renderLeaderboardTable(); } };
+    b.onclick = ()=>{ state.tab = b.dataset.tab; render(); if(state.tab==='leaderboard'){ state.lbWeek = state.lbWeek || state.settings.currentWeek; renderLeaderboardTable(); } if(state.tab==='commish' && state.isAdmin) renderScoreEntryTable(); };
   });
 
   if(state.tab==='lineup'){
@@ -1300,6 +1346,7 @@ function attachHandlers(){
     if(state.isAdmin){
       checkBackendStats(false);
       checkBackendRoster(false);
+      renderScoreEntryTable();
     }
     const saveSettingsBtn = document.getElementById('save-settings');
     if(saveSettingsBtn){
@@ -1368,22 +1415,8 @@ function attachHandlers(){
         render();
       };
     }
-    const saveScoresBtn = document.getElementById('save-scores');
-    if(saveScoresBtn){
-      saveScoresBtn.onclick = async ()=>{
-        // Only record a score for inputs the commissioner actually filled in — a blank
-        // box means "not scored yet," not "confirmed zero." This also matters for the
-        // per-player lock: only players with a real recorded score count as "played."
-        document.querySelectorAll('.score-input').forEach(inp=>{
-          if(inp.value === ''){ delete state.scores[inp.dataset.pid]; return; }
-          const val = parseFloat(inp.value);
-          if(!isNaN(val)) state.scores[inp.dataset.pid] = val;
-        });
-        const w = state.settings.currentWeek;
-        const ok = await sset('week:'+w+':scores', state.scores);
-        if(ok){ state.weekCache[w] = { ...(state.weekCache[w]||{}), scores: state.scores }; toast('Scores saved for ' + weekDisplayLabel(w) + '.'); render(); }
-      };
-    }
+    const scoreEntryWeekSel = document.getElementById('score-entry-week');
+    if(scoreEntryWeekSel) scoreEntryWeekSel.onchange = renderScoreEntryTable;
     const addPlayerBtn = document.getElementById('add-player');
     if(addPlayerBtn){
       addPlayerBtn.onclick = async ()=>{

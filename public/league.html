@@ -484,6 +484,23 @@ let state = {
 
 function money(n){ return '$' + Math.round(n).toLocaleString('en-US'); }
 
+// Short, human label for a player's current availability, driven by the hourly
+// roster-status cron (and the Commissioner's manual "Run Complete NFL Roster Update").
+// Returns '' for a normal, active, playing-this-week player — i.e. the common case adds
+// no clutter.
+function statusLabel(p){
+  if(!p) return '';
+  if(p.bye) return 'BYE';
+  if(p.status && p.status !== 'ACT') return p.status;
+  return '';
+}
+function statusBadgeHtml(p){
+  const label = statusLabel(p);
+  if(!label) return '';
+  const color = label==='BYE' ? '#8d99ae' : '#ff9aa2';
+  return ` <span class="pos-tag" style="background:${color}; color:#1d2230;">${label}</span>`;
+}
+
 /* ---------- bootstrap ---------- */
 // Week numbering: preseason weeks are -2, -1, 0 (Preseason Week 1/2/3), then the
 // regular season begins at week 1. This keeps "Week N" meaning exactly what it always
@@ -619,7 +636,8 @@ function renderLineupTab(){
       .filter(pl => pl.id === pid || !playedIds.has(pl.id)) // hide already-played players except the one already sitting here
       .map(pl=>{
         const sel = pl.id===pid ? 'selected' : '';
-        return `<option value="${pl.id}" ${sel}>${pl.name} (${pl.team}) — ${money(pl.salary)}</option>`;
+        const label = statusLabel(pl);
+        return `<option value="${pl.id}" ${sel}>${pl.name} (${pl.team}) — ${money(pl.salary)}${label ? ' [' + label + ']' : ''}</option>`;
       }).join('');
     return `
       <div class="slot">
@@ -628,7 +646,7 @@ function renderLineupTab(){
           <option value="">— choose player —</option>
           ${opts}
         </select>
-        ${p ? `<div class="slot-picked"><span class="pos-tag">${p.pos} · ${p.team}</span><span>${money(p.salary)}</span></div>` : ''}
+        ${p ? `<div class="slot-picked"><span class="pos-tag">${p.pos} · ${p.team}</span><span>${money(p.salary)}</span>${statusBadgeHtml(p)}</div>` : ''}
       </div>`;
   }).join('');
 
@@ -670,6 +688,7 @@ function renderLineupTab(){
         <button class="btn btn-primary" id="submit-lineup" ${state.settings.weekLocked ? 'disabled' : ''}>
           ${existing ? 'Update Lineup' : 'Submit Lineup'}
         </button>
+        <button class="btn btn-ghost" id="reuse-last-lineup" ${state.settings.weekLocked ? 'disabled' : ''}>Reuse last week's lineup</button>
         ${existing ? `<span class="field-note" style="align-self:center;">Last saved ${new Date(existing.submittedAt).toLocaleString()}</span>` : ''}
       </div>
     </div>
@@ -742,6 +761,40 @@ async function submitLineup(){
   }catch(e){
     toast('Could not reach the server to save your lineup. Try again in a moment.', true);
   }
+}
+
+// "Reuse last week's lineup" — pulls the manager's most recent prior week's saved
+// slots and drops them into the current, still-unsaved draft so they can review (and
+// tweak for byes/injuries/salary changes) before hitting Submit. Doesn't save anything
+// by itself — it's just a shortcut to avoid re-picking nine players from scratch.
+async function reuseLastWeekLineup(){
+  const name = (document.getElementById('manager-name').value || '').trim();
+  if(!name){ toast('Enter your name first so I know whose lineup to copy.', true); return; }
+  state.managerName = name;
+
+  const priorWeeks = state.weeks.filter(w => w < state.settings.currentWeek).sort((a,b)=>b-a);
+  if(!priorWeeks.length){ toast('There’s no earlier week to copy from yet.', true); return; }
+  const lastWeek = priorWeeks[0];
+
+  const data = await getWeekData(lastWeek);
+  const entry = data.lineups[name];
+  if(!entry){ toast(`No saved lineup found for "${name}" in ${weekDisplayLabel(lastWeek)}.`, true); return; }
+
+  const playedIds = new Set(Object.keys(state.scores));
+  let skipped = 0;
+  const newDraft = {};
+  SLOTS.forEach(s=>{
+    const pid = entry.slots[s.key];
+    if(!pid) return;
+    const p = playerById(pid);
+    // Skip a player who no longer exists in the pool, or who's already played this
+    // week (which would just get rejected on submit anyway).
+    if(!p || playedIds.has(pid)) { if(pid) skipped++; return; }
+    newDraft[s.key] = pid;
+  });
+  state.draft = newDraft;
+  render();
+  toast(`Copied your lineup from ${weekDisplayLabel(lastWeek)}` + (skipped ? ` — ${skipped} player${skipped===1?'':'s'} couldn’t be carried over (no longer in the pool, or already played this week).` : '.') + ' Review it, then Submit.');
 }
 
 async function renderMyHistoryTable(){
@@ -938,7 +991,7 @@ function renderPlayersTab(){
         <tbody>
           ${list.map(p=>`
             <tr>
-              <td>${p.name}</td>
+              <td>${p.name}${statusBadgeHtml(p)}</td>
               <td class="muted">${p.team||'—'}</td>
               <td><span class="pos-tag">${p.pos}</span></td>
               <td class="num" style="text-align:right;">${money(p.salary)}</td>
@@ -1106,7 +1159,7 @@ function renderCommishTab(){
 
     <div class="card">
       <h2>Weekly stats sync</h2>
-      <p class="muted">Pulls real stats from nflverse for the current week and fills in the score boxes below for review — no script, no copy/paste. You still click Save Scores to make it official.</p>
+      <p class="muted">Pulls real stats from ESPN for the current week and fills in the score boxes below for review — no script, no copy/paste. You still click Save Scores to make it official.</p>
       <div class="btn-row"><button class="btn btn-primary" id="run-stats-refresh">Run Stats Update Now</button></div>
       <div id="stats-refresh-status" class="field-note" style="margin-top:10px;"></div>
       <div class="divider"></div>
@@ -1191,19 +1244,19 @@ function renderCommishTab(){
       <div class="btn-row"><button class="btn btn-ghost" id="save-salaries">Save Changes</button></div>
       <div class="divider"></div>
       <h3>Weekly NFL roster update</h3>
-      <p class="muted">Pulls the current active roster straight from nflverse (free, public NFL stats data) and merges it into the pool below — new call-ups and trades get added, existing players get their team refreshed. Nobody's lineup history is affected. Run this once a week to keep the pool current.</p>
+      <p class="muted">Pulls the current active roster straight from ESPN (free, public NFL stats data) and merges it into the pool below — new call-ups and trades get added, existing players get their team refreshed. Nobody's lineup history is affected. Run this once a week to keep the pool current.</p>
       <div class="row" style="align-items:center;">
         <label style="display:flex; align-items:center; gap:8px; font-weight:400;">
           <input type="checkbox" id="keep-current-salary" checked style="width:auto;">
           Keep current salaries (recommended) — only refresh team/roster status, don't overwrite prices
         </label>
       </div>
-      <div class="field-note">Unchecking this overwrites existing players' salaries too, using nflverse-derived pricing. A live DraftKings salary feed isn't something this can reliably pull — DraftKings doesn't publish a stable public API for it, so "real-time DK pricing" would mean scraping an undocumented endpoint that could silently break. This uses the same stable nflverse-based pricing model instead, and is upfront about that rather than pretending otherwise.</div>
+      <div class="field-note">Unchecking this overwrites existing players' salaries too, using flat default pricing by position. A live DraftKings salary feed isn't something this can reliably pull — DraftKings doesn't publish a stable public API for it, so "real-time DK pricing" would mean scraping an undocumented endpoint that could silently break. This uses flat position-based defaults instead, and is upfront about that rather than pretending otherwise.</div>
       <div class="btn-row"><button class="btn btn-primary" id="run-roster-refresh">Run Complete NFL Roster Update</button></div>
       <div id="roster-refresh-status" class="field-note" style="margin-top:10px;"></div>
       <div class="divider"></div>
       <h3>Bulk import players (manual fallback)</h3>
-      <p class="muted">If the one-click update above can't reach nflverse for some reason, run <code>node nfl_stats_sync.js roster --season 2026</code> yourself and paste the JSON file it writes here instead. Same merge behavior either way.</p>
+      <p class="muted">If the one-click update above can't reach ESPN for some reason, run <code>node nfl_stats_sync.js roster --season 2026</code> yourself and paste the JSON file it writes here instead. Same merge behavior either way.</p>
       <label>Paste roster JSON</label>
       <textarea id="import-players-json" rows="5" style="width:100%; background:rgba(0,0,0,0.25); border:1px solid var(--border); color:var(--chalk); border-radius:8px; padding:10px 12px; font-family:'Space Mono', monospace; font-size:12px;" placeholder='[{"id":"p_josh_allen","name":"Josh Allen","pos":"QB","team":"BUF","salary":8900}, ...]'></textarea>
       <div class="btn-row"><button class="btn btn-ghost" id="apply-import-players">Import &amp; Merge Players</button></div>
@@ -1312,6 +1365,9 @@ function attachHandlers(){
     });
     const submitBtn = document.getElementById('submit-lineup');
     if(submitBtn) submitBtn.onclick = submitLineup;
+
+    const reuseBtn = document.getElementById('reuse-last-lineup');
+    if(reuseBtn) reuseBtn.onclick = reuseLastWeekLineup;
 
     const myhistBtn = document.getElementById('myhist-view');
     if(myhistBtn) myhistBtn.onclick = renderMyHistoryTable;
@@ -1489,7 +1545,7 @@ function attachHandlers(){
         const keepCurrentSalary = document.getElementById('keep-current-salary').checked;
         rosterRefreshBtn.disabled = true;
         rosterRefreshBtn.textContent = 'Updating\u2026 this can take up to 30 seconds';
-        statusEl.textContent = 'Pulling the current active roster from nflverse\u2026';
+        statusEl.textContent = 'Pulling the current active roster from ESPN\u2026';
         statusEl.style.color = '';
         try{
           const res = await fetch('/api/roster/live-refresh', {
@@ -1522,7 +1578,7 @@ function attachHandlers(){
         const statusEl = document.getElementById('stats-refresh-status');
         statsRefreshBtn.disabled = true;
         statsRefreshBtn.textContent = 'Fetching this week\u2019s stats\u2026';
-        statusEl.textContent = 'Pulling real stats from nflverse for ' + weekDisplayLabel(state.settings.currentWeek) + '\u2026';
+        statusEl.textContent = 'Pulling real stats from ESPN for ' + weekDisplayLabel(state.settings.currentWeek) + '\u2026';
         statusEl.style.color = '';
         try{
           const res = await fetch('/api/stats/live-refresh', {
@@ -1536,7 +1592,7 @@ function attachHandlers(){
           render();
           const freshStatusEl = document.getElementById('stats-refresh-status');
           let msg = `Filled in ${body.matched} player score${body.matched===1?'':'s'} below — review, then click Save Scores.`;
-          if(body.unmatchedCount) msg += ` (${body.unmatchedCount} name${body.unmatchedCount===1?'':'s'} from nflverse didn\u2019t match anyone in your pool.)`;
+          if(body.unmatchedCount) msg += ` (${body.unmatchedCount} name${body.unmatchedCount===1?'':'s'} from ESPN didn\u2019t match anyone in your pool.)`;
           if(body.dstNote) msg += ' ' + body.dstNote;
           if(freshStatusEl) freshStatusEl.textContent = msg;
           toast('Stats pulled — scroll down to review and save.');
@@ -1553,6 +1609,35 @@ function attachHandlers(){
     }
   }
 }
+
+// Live-tracking while games are playing: the actual data refresh happens server-side
+// on a schedule (see README.md's GitHub Actions cron setup — hourly roster/status,
+// every 30 minutes for stats). This just re-reads that already-refreshed data into the
+// open page periodically, so an owner watching the Lineup/Leaderboard/Players tab sees
+// scores and statuses move without having to reload the browser tab themselves. It
+// avoids clobbering anyone mid-edit by skipping the visual re-render (but still pulling
+// fresh data in the background) while a form field is focused.
+const LIVE_POLL_MS = 60 * 1000;
+async function livePollTick(){
+  try{
+    const [players, scores] = await Promise.all([
+      sget('players'),
+      sget('week:' + state.settings.currentWeek + ':scores'),
+    ]);
+    if(players) state.players = players;
+    if(scores){
+      state.scores = scores;
+      state.weekCache[state.settings.currentWeek] = { ...(state.weekCache[state.settings.currentWeek]||{}), scores };
+    }
+    const active = document.activeElement;
+    const isTyping = active && ['INPUT','SELECT','TEXTAREA'].includes(active.tagName);
+    if(!isTyping && ['lineup','leaderboard','players'].includes(state.tab)){
+      render();
+      if(state.tab==='leaderboard') renderLeaderboardTable();
+    }
+  }catch(e){ /* quiet — next tick will just try again */ }
+}
+setInterval(livePollTick, LIVE_POLL_MS);
 
 boot();
 </script>

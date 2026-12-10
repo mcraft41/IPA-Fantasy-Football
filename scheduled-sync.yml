@@ -1,0 +1,74 @@
+name: Scheduled league sync
+
+# OPTIONAL — server.js now also runs these same three jobs itself, on its own timer
+# (see runInternalScheduler() near the bottom of server.js), which works fine as long
+# as the dyno stays awake, e.g. on a paid Render plan. This workflow is a backup/
+# alternative to that: useful if you ever turn the built-in scheduler off
+# (INTERNAL_SCHEDULER=off), move to a plan where the dyno can sleep, or just want a
+# second, independent path in case the built-in one ever stalls. GitHub runs it on a
+# schedule for free and simply curls the three protected /api/cron/* endpoints added to
+# server.js. The curl commands below allow a long timeout with retries in case the
+# dyno needs a moment to wake up or is briefly busy.
+#
+# One-time setup (see README.md for the full walkthrough):
+#   1. In Render: set an environment variable CRON_SECRET to some long random string,
+#      and redeploy.
+#   2. In this GitHub repo: Settings -> Secrets and variables -> Actions -> New repository
+#      secret, add:
+#        LEAGUE_URL   = https://ipa-fantasy-football.onrender.com   (no trailing slash)
+#        CRON_SECRET  = the exact same string you put in Render
+#   3. That's it — this workflow starts running on its own schedule once it's on the
+#      default branch. You can also trigger any job manually from the Actions tab
+#      ("Run workflow") to test it without waiting for the clock.
+#
+# Note on timing: GitHub's scheduled workflows are "best effort" — a run can be a few
+# minutes late during busy periods, so "every hour" / "every 30 minutes" means "about
+# that often," not to the second.
+
+on:
+  schedule:
+    - cron: '0 * * * *'      # roster/status refresh — top of every hour
+    - cron: '*/30 * * * *'   # stats refresh + auto-advance check — every 30 minutes
+  workflow_dispatch:
+    inputs:
+      job:
+        description: 'Which job to run manually'
+        type: choice
+        options: [roster, stats, advance, all]
+        default: all
+
+jobs:
+  refresh-roster:
+    # Hourly: `0 * * * *`, or manual dispatch asking for 'roster' or 'all'.
+    if: github.event.schedule == '0 * * * *' || github.event.inputs.job == 'roster' || github.event.inputs.job == 'all' || github.event_name == 'workflow_dispatch' && github.event.inputs.job == ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Hit /api/cron/refresh-roster
+        run: |
+          curl --fail --silent --show-error \
+            --retry 3 --retry-delay 15 --max-time 90 \
+            -X POST "${{ secrets.LEAGUE_URL }}/api/cron/refresh-roster?key=${{ secrets.CRON_SECRET }}"
+
+  refresh-stats:
+    # Every 30 minutes: `*/30 * * * *`, or manual dispatch asking for 'stats' or 'all'.
+    if: github.event.schedule == '*/30 * * * *' || github.event.inputs.job == 'stats' || github.event.inputs.job == 'all'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Hit /api/cron/refresh-stats
+        run: |
+          curl --fail --silent --show-error \
+            --retry 3 --retry-delay 15 --max-time 90 \
+            -X POST "${{ secrets.LEAGUE_URL }}/api/cron/refresh-stats?key=${{ secrets.CRON_SECRET }}"
+
+  auto-advance:
+    # Runs right after the stats refresh, same cadence, so it's checking against the
+    # scores that refresh-stats just pulled.
+    needs: refresh-stats
+    if: always() && (github.event.schedule == '*/30 * * * *' || github.event.inputs.job == 'advance' || github.event.inputs.job == 'all')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Hit /api/cron/auto-advance
+        run: |
+          curl --fail --silent --show-error \
+            --retry 3 --retry-delay 15 --max-time 90 \
+            -X POST "${{ secrets.LEAGUE_URL }}/api/cron/auto-advance?key=${{ secrets.CRON_SECRET }}"

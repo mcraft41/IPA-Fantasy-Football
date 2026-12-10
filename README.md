@@ -1,3 +1,4 @@
+[README.md](https://github.com/user-attachments/files/36164268/README.md)
 # Cap Room backend
 
 This server does two jobs now:
@@ -57,6 +58,11 @@ want the companion script to push weekly stats/rosters to it automatically, see 
 | GET | `/api/stats/:season/:week` | none | Fetch a specific week (Option B) |
 | POST | `/api/roster` | `X-Api-Key` header | Script pushes `{ season, players }` (Option B) |
 | GET | `/api/roster/latest?season=2026` | none | Check for the newest synced roster (Option B) |
+| POST | `/api/roster/live-refresh` | none (Commissioner-tab gated) | One-click roster pull, now also tags each player's status (ACT/IR/OUT/etc) and bye week |
+| POST | `/api/stats/live-refresh` | none (Commissioner-tab gated) | One-click stats pull for commissioner review before saving |
+| GET/POST | `/api/cron/refresh-roster?key=...` | `CRON_SECRET` | **New.** Scheduled hourly player-status/bye refresh — auto-saves, no review step |
+| GET/POST | `/api/cron/refresh-stats?key=...` | `CRON_SECRET` | **New.** Scheduled 30-minute live score refresh — auto-saves, no review step |
+| GET/POST | `/api/cron/auto-advance?key=...` | `CRON_SECRET` | **New.** Advances to next week once that week's games are final and stats are in |
 | GET | `/health` | none | Health check |
 
 The `/api/kv/*` endpoints have no login, same as the original app's "shared, no
@@ -70,7 +76,7 @@ only by the companion script) require the API key so randoms can't push fake sco
 ```
 cd backend
 npm install        # no-op, there are no dependencies — just for convention
-SYNC_API_KEY=pick-a-real-secret node server.js
+SYNC_API_KEY=pick-a-real-secret CRON_SECRET=pick-another-secret node server.js
 ```
 
 Visit `http://localhost:3000/` to see the league itself, or `http://localhost:3000/health`
@@ -83,15 +89,122 @@ for a quick `{"ok":true}` check.
 3. Connect the repo. Render auto-detects Node; set:
    - **Build Command:** `npm install`
    - **Start Command:** `node server.js`
-4. Under **Environment**, add a variable: `SYNC_API_KEY` = a secret you make up (only
-   needed if you're also using Option B; harmless to set either way).
+4. Under **Environment**, add variables:
+   - `SYNC_API_KEY` = a secret you make up (only needed if you're also using Option B;
+     harmless to set either way).
+   - `CRON_SECRET` = another secret you make up — protects the `/api/cron/*`
+     endpoints used by the automated features below.
 5. Deploy. Render gives you a URL like `https://cap-room-sync.onrender.com`.
 6. Visit that URL directly — you should see the league itself. Share this URL with
    your league.
 
 Free tier note: Render's free web services spin down after ~15 minutes of no traffic
-and take a few seconds to wake back up on the next request — the first visitor after
-a quiet spell will see a few seconds' delay, then it's normal speed for everyone else.
+and take a few seconds to wake back up on the next request. **If you're on a paid
+Render plan, this doesn't apply to you** — the dyno stays up around the clock, which
+is exactly what the automated features below need to run reliably.
+
+## Live data source: ESPN
+
+The one-click roster/stats pulls, and all of the scheduled automation below, read
+from ESPN's public site API (the same one espn.com's own scoreboard/box-score pages
+use) — not from a static end-of-season archive, so stats and status actually move
+during a live game.
+
+A couple of honest caveats, since this is ESPN's own internal API rather than an
+official, documented, versioned one:
+- It can change shape at any time without notice, which would break these fetches.
+  The code reads fields by name rather than fixed position wherever possible, and
+  wraps each team/game fetch so one bad response doesn't take the whole refresh down
+  — but this hasn't been exercised against a real live game yet (this environment has
+  no network path to espn.com to test with). **Run the Commissioner tab's "Run
+  Complete NFL Roster Update" and "Run Stats Update Now" buttons once and check the
+  results before trusting the automated schedule.**
+- NFL.com was the other source asked for, but it doesn't have an equivalent public
+  API — NFL's live data lives behind `api.nfl.com`, which needs a private OAuth client
+  NFL hasn't published for outside use. If that changes, `server.js`'s "LIVE DATA
+  SOURCE" section at the top is where to add it.
+- Kicker scoring (field-goal distance tiers) and defensive touchdowns/fumble
+  recoveries are parsed from ESPN's scoring-play text log rather than a clean stat
+  column, since ESPN doesn't break those out as neatly as passing/rushing/receiving
+  stats. It's best-effort — matched by exact text pattern (e.g. "`Jones 43 Yd Field
+  Goal`") — and the commissioner can always hand-correct a D/ST or kicker score from
+  the Commissioner tab same as before.
+- The old nflverse-based setup also estimated each new player's salary from their
+  season-long scoring average; ESPN's public API doesn't expose an equivalent
+  season-totals file, so new players now get a flat default salary by position
+  instead, same as a player ESPN has no stats history for. The commissioner can still
+  hand-adjust any salary.
+
+## Automated features (new)
+
+Four things now happen without anyone clicking a button:
+
+1. **Hourly player-status updates** — IR, Out, Questionable, bye week, and other
+   status changes are pulled in and shown as a badge next to the player's name
+   (lineup builder, player pool). Previously, a player who wasn't fully active just
+   silently disappeared from the pool instead of being flagged — that's fixed too.
+2. **Live score updates every 30 minutes** — real stats are pulled from ESPN and saved
+   straight into the current week's scores, so the Leaderboard and Players tabs move
+   on their own while people have the page open (the page also polls in the browser
+   every 60 seconds to pick up whatever the last server-side refresh found).
+3. **Reuse last week's lineup** — a button next to "Submit Lineup" that copies a
+   manager's most recent previous week's picks into the current week's draft for them
+   to review/tweak and resubmit. Pure client-side logic — needs no setup.
+4. **Auto-advance to the next week** — once every game in the current week is final
+   *and* that week's stats have actually been pulled in, the league automatically
+   opens the next week (same as clicking "Advance to Next Week" in the Commissioner
+   tab).
+
+Features 1, 2, and 4 need something to actually trigger them on a schedule. Since you're
+on a **paid Render plan**, the simplest option is this server's own built-in scheduler —
+no extra setup, no third-party account:
+
+### Option 1 (recommended for a paid plan): built-in scheduler
+
+`server.js` now runs its own timers — roster/status every hour, stats + the
+auto-advance check every 30 minutes — directly in the Node process. This only works
+reliably when the dyno doesn't sleep, which is exactly what you get on a paid plan.
+It's on by default; nothing to configure. You'll see each run logged in Render's
+**Logs** tab (`[scheduler] refresh-roster: {...}`, etc.) so you can confirm it's
+firing and check its results.
+
+To turn it off (e.g. if you'd rather drive everything from Option 2 below instead):
+add an environment variable `INTERNAL_SCHEDULER` = `off` in Render.
+
+You should still set `CRON_SECRET` (see below) even when using the built-in
+scheduler, since the `/api/cron/*` endpoints stay reachable over HTTP too and are
+worth keeping key-protected.
+
+### Option 2: external scheduler (GitHub Actions)
+
+This repo also includes `.github/workflows/scheduled-sync.yml`, which hits the same
+three `/api/cron/*` endpoints over HTTP on a timer, for free, using GitHub's own
+infrastructure. Useful as a backup to Option 1, or if you ever move off a plan that
+keeps the dyno awake.
+
+1. **On Render:** open your service → **Environment** → add `CRON_SECRET` = some long
+   random string (anything — a password generator's output is fine) → save (this
+   redeploys the service).
+2. **On GitHub:** open this repo → **Settings** → **Secrets and variables** →
+   **Actions** → **New repository secret**, and add two secrets:
+   - `LEAGUE_URL` = your Render URL, e.g. `https://ipa-fantasy-football.onrender.com`
+     (no trailing slash)
+   - `CRON_SECRET` = the exact same string you just set in Render
+3. That's it. The workflow starts running on its own once it's on the default branch.
+4. To test it without waiting for the clock: go to the **Actions** tab → **Scheduled
+   league sync** → **Run workflow** → pick a job (`roster`, `stats`, `advance`, or
+   `all`) → **Run workflow**. Check the run's logs for the JSON response.
+
+Notes:
+- If both Option 1 and Option 2 are left on at once, the jobs just run twice —
+  harmless, just a little redundant. Turn off one if you'd rather not.
+- GitHub's scheduled workflows are "best effort" — a run can land a few minutes late
+  during busy periods, so "every hour" / "every 30 minutes" means "about that often,"
+  not to the second.
+- Any other scheduler that can hit a URL on a timer works the same way too —
+  cron-job.org, UptimeRobot (as a monitor with a URL), a Render paid **Cron Job**
+  service, etc. Just have it call the three `/api/cron/*` URLs with the same `?key=`
+  query string.
 
 ## Alternatives (also free)
 

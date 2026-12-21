@@ -1,4 +1,4 @@
-[README.md](https://github.com/user-attachments/files/36164268/README.md)
+[README.md](https://github.com/user-attachments/files/36663465/README.md)
 # Cap Room backend
 
 This server does two jobs now:
@@ -129,11 +129,46 @@ official, documented, versioned one:
   stats. It's best-effort — matched by exact text pattern (e.g. "`Jones 43 Yd Field
   Goal`") — and the commissioner can always hand-correct a D/ST or kicker score from
   the Commissioner tab same as before.
-- The old nflverse-based setup also estimated each new player's salary from their
-  season-long scoring average; ESPN's public API doesn't expose an equivalent
-  season-totals file, so new players now get a flat default salary by position
-  instead, same as a player ESPN has no stats history for. The commissioner can still
-  hand-adjust any salary.
+- Salaries aren't priced from ESPN at all — see "Market pricing: DraftKings + FanDuel
+  average," right below.
+
+## Market pricing: DraftKings + FanDuel average
+
+Every completed roster update (manual button, hourly automated refresh — doesn't
+matter which) re-prices **every** player, not just new ones, from the average of
+DraftKings' and FanDuel's current NFL salary-cap slate prices. Both run the same
+"salary cap, build a lineup under a budget" contest format this league uses, which is
+why those two specifically were picked as the reference prices.
+
+- If both platforms have a price for a player, their prices are averaged (rounded to
+  the nearest $100).
+- If only one platform lists them, that one price is used alone.
+- If neither platform has them listed this run (a bye week, a practice-squad call-up,
+  someone between NFL teams, etc.), their price is left exactly as it was — never
+  reset or zeroed out for lack of data.
+- A brand-new player nobody's ever priced before, with no DK/FD listing either, gets
+  the same flat default-by-position as before (adjustable by the commissioner).
+
+**This is experimental and unverified.** Neither DraftKings nor FanDuel publishes an
+official, documented, stable public API for salary data — the functions in
+`server.js` (`fetchDraftKingsSalaries`, `fetchFanDuelSalaries`) hit the same internal
+endpoints their own lobby pages call, the way most hobbyist DFS tools do it. That
+means:
+- Either one can change its response shape, add new auth requirements, rate-limit, or
+  block this kind of access entirely, at any time, with no warning.
+- This sandbox has no network path to draftkings.com or fanduel.com, so none of this
+  has been tested against the real, current responses — only written to the shape
+  those endpoints are commonly documented (by other open-source tools) to return.
+- Each platform fetch is wrapped so a failure there just means "that platform
+  contributed nothing this run" (logged, not thrown) — the other platform's prices,
+  or failing that, whatever salaries already existed, still carry through untouched.
+
+**Please run the Commissioner tab's "Run Complete NFL Roster Update" button once and
+check the result message (it reports how many players got priced and which
+platform(s) it came from) before relying on the automated hourly version.** If both
+platforms come back unavailable, you'll see that in the message and in Render's Logs
+tab (`Market pricing skipped this run: ...`) — salaries just won't move that run, and
+the app keeps working normally otherwise.
 
 ## Automated features (new)
 

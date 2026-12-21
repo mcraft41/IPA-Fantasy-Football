@@ -236,6 +236,165 @@ function normalizeStatus(raw) {
 }
 
 /* ---------------------------------------------------------------------------
+ * MARKET SALARY PRICING — on every roster update, every player's price is set from
+ * the average of DraftKings' and FanDuel's current NFL salary-cap slate prices (both
+ * run the same "salary cap, pick a lineup under a budget" format this league uses).
+ * If only one platform has a price for a player, that one is used alone; if neither
+ * does, the player's price is left as whatever it already was (or the flat default,
+ * for a brand-new player).
+ *
+ * IMPORTANT — same caveat as the ESPN section above, but more so: neither DraftKings
+ * nor FanDuel publishes an official, documented, stable public API for this. These are
+ * the internal endpoints their own lobby pages call, reverse-engineered the way most
+ * hobbyist DFS tools do it. They can rename fields, require new auth/headers, rate-limit,
+ * or block entirely at any time with zero notice, and this sandbox has no network path
+ * to draftkings.com or fanduel.com to test against. Code below is defensive (every
+ * platform fetch is wrapped so a failure there just means "that platform didn't
+ * contribute a price this run," never a crash), but treat this as experimental until
+ * you've watched a real "Run Complete NFL Roster Update" and confirmed prices moved
+ * the way you expect.
+ * ------------------------------------------------------------------------- */
+
+// Loose name matching across three different sources that don't spell names the same
+// way (suffixes, periods, hyphens): "Patrick Mahomes II" / "P. Mahomes" / "Mahomes".
+function normalizeName(name) {
+  return (name || '')
+    .toLowerCase()
+    .replace(/[.'`]/g, '')
+    .replace(/\b(jr|sr|ii|iii|iv|v)\b\.?/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+// DraftKings: finds the current NFL "Classic" (full-roster) slate and pulls its
+// player salaries. DK groups contests into draft groups by slate; this picks the
+// draft group shared by the most contests, which in practice is reliably the
+// main/Classic full-slate (single-game "Showdown" slates are split out into their own
+// much smaller groups, so they naturally lose this vote).
+async function fetchDraftKingsSalaries() {
+  const lobby = await fetch('https://www.draftkings.com/lobby/getcontests?sport=NFL', {
+    headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+  });
+  if (!lobby.ok) throw new Error(`DraftKings lobby HTTP ${lobby.status}`);
+  const lobbyData = await lobby.json();
+  const contests = lobbyData.Contests || lobbyData.contests || [];
+  if (!contests.length) throw new Error('DraftKings returned no NFL contests');
+
+  const countByGroup = {};
+  contests.forEach(c => {
+    const dg = c.dg || c.DraftGroupId;
+    if (dg != null) countByGroup[dg] = (countByGroup[dg] || 0) + 1;
+  });
+  const draftGroupId = Object.entries(countByGroup).sort((a, b) => b[1] - a[1])[0][0];
+
+  const dgRes = await fetch(`https://api.draftkings.com/draftgroups/v1/draftgroups/${draftGroupId}/draftables`, {
+    headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+  });
+  if (!dgRes.ok) throw new Error(`DraftKings draftables HTTP ${dgRes.status}`);
+  const dgData = await dgRes.json();
+  const byName = {}, byTeam = {};
+  (dgData.draftables || []).forEach(d => {
+    const name = d.displayName || `${d.firstName || ''} ${d.lastName || ''}`.trim();
+    const salary = Number(d.salary);
+    if (!name || !salary) return;
+    const posName = (d.position || (d.rosterSlotId && '') || '').toUpperCase();
+    if (posName === 'DST' || posName === 'DEF') {
+      const team = (d.teamAbbreviation || '').toUpperCase();
+      if (team) byTeam[team] = salary;
+    } else {
+      byName[normalizeName(name)] = salary;
+    }
+  });
+  return { byName, byTeam };
+}
+
+// FanDuel: finds the current NFL main slate (same "most contests share this id" trick
+// as DraftKings above) and pulls its player salaries.
+async function fetchFanDuelSalaries() {
+  const listRes = await fetch('https://api.fanduel.com/fixture-lists?sport=NFL', {
+    headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+  });
+  if (!listRes.ok) throw new Error(`FanDuel fixture-lists HTTP ${listRes.status}`);
+  const listData = await listRes.json();
+  const fixtureLists = listData.fixture_lists || listData.fixtureLists || [];
+  if (!fixtureLists.length) throw new Error('FanDuel returned no NFL fixture lists');
+  // Prefer whichever fixture list has the most games — that's the full main slate,
+  // as opposed to a single-game or short-slate special.
+  const main = fixtureLists.slice().sort((a, b) =>
+    ((b.fixtures || []).length) - ((a.fixtures || []).length)
+  )[0];
+  const fixtureListId = main.id;
+
+  const playersRes = await fetch(`https://api.fanduel.com/fixture-lists/${fixtureListId}/players`, {
+    headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+  });
+  if (!playersRes.ok) throw new Error(`FanDuel players HTTP ${playersRes.status}`);
+  const playersData = await playersRes.json();
+  const list = playersData.players || playersData.data || [];
+  const byName = {}, byTeam = {};
+  list.forEach(p => {
+    const name = p.full_name || `${p.first_name || ''} ${p.last_name || ''}`.trim();
+    const salary = Number(p.salary);
+    if (!name || !salary) return;
+    const pos = (p.position || '').toUpperCase();
+    if (pos === 'D' || pos === 'DST' || pos === 'DEF') {
+      const team = (p.team && (p.team.abbreviation || p.team)) || '';
+      if (team) byTeam[String(team).toUpperCase()] = salary;
+    } else {
+      byName[normalizeName(name)] = salary;
+    }
+  });
+  return { byName, byTeam };
+}
+
+// Calls both platforms and averages whatever each one found. A platform that errors
+// out just contributes nothing (logged, not thrown) rather than failing the whole
+// roster refresh — the other platform's prices (or, failing that, existing prices)
+// still go through.
+async function fetchMarketSalaries() {
+  const [dk, fd] = await Promise.all([
+    fetchDraftKingsSalaries().catch(e => { console.warn('DraftKings pricing unavailable this run:', e.message); return null; }),
+    fetchFanDuelSalaries().catch(e => { console.warn('FanDuel pricing unavailable this run:', e.message); return null; }),
+  ]);
+
+  function average(key, dkMap, fdMap) {
+    const result = {};
+    const names = new Set([...Object.keys(dkMap || {}), ...Object.keys(fdMap || {})]);
+    names.forEach(n => {
+      const vals = [];
+      if (dkMap && dkMap[n] != null) vals.push(dkMap[n]);
+      if (fdMap && fdMap[n] != null) vals.push(fdMap[n]);
+      if (vals.length) result[n] = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length / 100) * 100;
+    });
+    return result;
+  }
+
+  return {
+    byName: average('byName', dk && dk.byName, fd && fd.byName),
+    byTeam: average('byTeam', dk && dk.byTeam, fd && fd.byTeam),
+    dkOk: !!dk, fdOk: !!fd,
+  };
+}
+
+// Applies the DraftKings/FanDuel average onto every player in the pool (offense
+// matched by normalized name, D/ST matched by team code). Players neither platform
+// has a current listing for — a bye-week player, a practice-squad call-up, etc. —
+// simply keep whatever salary they already had, rather than being zeroed out.
+function applyMarketPricing(players, market) {
+  let priced = 0;
+  players.forEach(p => {
+    if (p.pos === 'DST') {
+      const v = market.byTeam[p.team];
+      if (v != null) { p.salary = v; priced++; }
+    } else {
+      const v = market.byName[normalizeName(p.name)];
+      if (v != null) { p.salary = v; priced++; }
+    }
+  });
+  return priced;
+}
+
+/* ---------------------------------------------------------------------------
  * LIVE ROSTER REFRESH — lets the commissioner pull the current active NFL roster
  * (plus each player's status and bye week) with one click, instead of running a
  * separate script by hand. Loops all 32 teams' rosters from ESPN's site API.
@@ -514,9 +673,25 @@ async function runRosterRefresh(seasonOverride) {
   const freshPlayers = await fetchLiveRoster(season, appWeek);
   const existingPlayers = Array.isArray(db.kv.players) ? db.kv.players : [];
   const { players, added, updated } = mergeRoster(existingPlayers, freshPlayers, true);
+
+  // Every roster update re-prices every player from the DraftKings/FanDuel average,
+  // not just newly-added ones — see "MARKET SALARY PRICING" above for how and why.
+  let priced = 0, dkOk = false, fdOk = false;
+  try {
+    const market = await fetchMarketSalaries();
+    dkOk = market.dkOk; fdOk = market.fdOk;
+    priced = applyMarketPricing(players, market);
+  } catch (e) {
+    console.warn('Market pricing skipped this run:', e.message);
+  }
+
   db.kv.players = players;
   saveDB(db);
-  return { season, appWeek, added, updated, total: players.length, refreshedAt: new Date().toISOString() };
+  return {
+    season, appWeek, added, updated, total: players.length,
+    priced, pricingSources: { draftKings: dkOk, fanDuel: fdOk },
+    refreshedAt: new Date().toISOString(),
+  };
 }
 
 async function runStatsRefresh(seasonOverride) {
@@ -685,6 +860,12 @@ const server = http.createServer(async (req, res) => {
   // pool (db.kv.players) — existing players keep their id/history, new ones get added.
   // No API key required, matching the rest of this app's "shared, no login" model —
   // it's gated by the Commissioner tab's passcode in the browser instead.
+  //
+  // Every completed roster update also re-prices every player (new and existing) from
+  // the DraftKings/FanDuel salary average — see "MARKET SALARY PRICING" further up.
+  // `keepCurrentSalary` still governs the old ESPN-only fallback behavior (what a
+  // player's salary does when NEITHER platform has a current listing for them), but no
+  // longer blocks the platform-average price from landing when one is found.
   if (req.method === 'POST' && url.pathname === '/api/roster/live-refresh') {
     try {
       const body = await readBody(req);
@@ -696,10 +877,24 @@ const server = http.createServer(async (req, res) => {
 
       const existingPlayers = Array.isArray(db.kv.players) ? db.kv.players : [];
       const { players, added, updated } = mergeRoster(existingPlayers, freshPlayers, keepCurrentSalary);
+
+      let priced = 0, dkOk = false, fdOk = false;
+      try {
+        const market = await fetchMarketSalaries();
+        dkOk = market.dkOk; fdOk = market.fdOk;
+        priced = applyMarketPricing(players, market);
+      } catch (e) {
+        console.warn('Market pricing skipped this run:', e.message);
+      }
+
       db.kv.players = players;
       saveDB(db);
 
-      sendJSON(res, 200, { ok: true, season, added, updated, total: players.length, keepCurrentSalary, refreshedAt: new Date().toISOString() });
+      sendJSON(res, 200, {
+        ok: true, season, added, updated, total: players.length, keepCurrentSalary,
+        priced, pricingSources: { draftKings: dkOk, fanDuel: fdOk },
+        refreshedAt: new Date().toISOString(),
+      });
     } catch (e) {
       sendJSON(res, 502, { ok: false, error: 'Could not complete the roster update: ' + e.message });
     }

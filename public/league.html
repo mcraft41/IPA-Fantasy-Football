@@ -1244,14 +1244,14 @@ function renderCommishTab(){
       <div class="btn-row"><button class="btn btn-ghost" id="save-salaries">Save Changes</button></div>
       <div class="divider"></div>
       <h3>Weekly NFL roster update</h3>
-      <p class="muted">Pulls the current active roster straight from ESPN (free, public NFL stats data) and merges it into the pool below — new call-ups and trades get added, existing players get their team refreshed. Nobody's lineup history is affected. Run this once a week to keep the pool current.</p>
+      <p class="muted">Pulls the current active roster straight from ESPN (free, public NFL stats data) and merges it into the pool below — new call-ups and trades get added, existing players get their team refreshed. Nobody's lineup history is affected. Every player's salary is also re-priced from the average of DraftKings' and FanDuel's current NFL salary-cap slate prices (both use this same "salary cap, build a lineup under a budget" format). Run this once a week — or let the hourly automated refresh do it — to keep the pool current.</p>
       <div class="row" style="align-items:center;">
         <label style="display:flex; align-items:center; gap:8px; font-weight:400;">
           <input type="checkbox" id="keep-current-salary" checked style="width:auto;">
-          Keep current salaries (recommended) — only refresh team/roster status, don't overwrite prices
+          If neither platform has a current price for a player, keep their existing salary (recommended) instead of resetting it to a flat default
         </label>
       </div>
-      <div class="field-note">Unchecking this overwrites existing players' salaries too, using flat default pricing by position. A live DraftKings salary feed isn't something this can reliably pull — DraftKings doesn't publish a stable public API for it, so "real-time DK pricing" would mean scraping an undocumented endpoint that could silently break. This uses flat position-based defaults instead, and is upfront about that rather than pretending otherwise.</div>
+      <div class="field-note">Market pricing note: neither DraftKings nor FanDuel publishes an official public API for this — these pulls use the same internal endpoints their own lobby pages call, which can change or get blocked without notice. When a player isn't listed on either platform this run (a bye week, practice-squad call-up, etc.), their price is left alone rather than guessed at. Check the result message below after running this to see how many players a price was actually found for.</div>
       <div class="btn-row"><button class="btn btn-primary" id="run-roster-refresh">Run Complete NFL Roster Update</button></div>
       <div id="roster-refresh-status" class="field-note" style="margin-top:10px;"></div>
       <div class="divider"></div>
@@ -1558,7 +1558,14 @@ function attachHandlers(){
           state.players = await sget('players') || state.players;
           render();
           const freshStatusEl = document.getElementById('roster-refresh-status');
-          if(freshStatusEl) freshStatusEl.textContent = `Done — ${body.added} new player${body.added===1?'':'s'} added, ${body.updated} updated (${keepCurrentSalary ? 'salaries kept as-is' : 'salaries refreshed too'}). ${body.total} total in the pool now.`;
+          if(freshStatusEl){
+            const sources = body.pricingSources || {};
+            const sourceNote = (sources.draftKings && sources.fanDuel) ? 'DraftKings + FanDuel average'
+              : sources.draftKings ? 'DraftKings only (FanDuel unavailable this run)'
+              : sources.fanDuel ? 'FanDuel only (DraftKings unavailable this run)'
+              : 'neither platform reachable this run — existing salaries untouched';
+            freshStatusEl.textContent = `Done — ${body.added} new player${body.added===1?'':'s'} added, ${body.updated} updated. Re-priced ${body.priced||0} player${(body.priced||0)===1?'':'s'} from ${sourceNote}. ${body.total} total in the pool now.`;
+          }
           toast('Roster update complete.');
         }catch(e){
           if(statusEl){
